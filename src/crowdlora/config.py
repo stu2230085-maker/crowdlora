@@ -134,6 +134,19 @@ class RepositorySettings(BaseModel):
     github_repo: str
     submissions_dir: str = "submissions"
     hf_repo: str | None = None
+    anonymous_submit_url: str | None = None
+
+    @model_validator(mode="after")
+    def _validate_anonymous_url(self) -> RepositorySettings:
+        if self.anonymous_submit_url is not None:
+            url = self.anonymous_submit_url.strip()
+            if not url:
+                self.anonymous_submit_url = None
+            elif not url.startswith("https://"):
+                raise ValueError("repository.anonymous_submit_url must start with 'https://'")
+            else:
+                self.anonymous_submit_url = url
+        return self
 
 
 class AppConfig(BaseModel):
