@@ -270,20 +270,26 @@ def load_base_model_for_eval(
     if tokenizer.pad_token is None:
         tokenizer.pad_token = tokenizer.eos_token
 
+    native_bf16 = (
+        has_cuda
+        and torch.cuda.get_device_capability(0)[0] >= 8
+        and bool(torch.cuda.is_bf16_supported())
+    )
     model_kwargs: dict[str, object] = {}
     if has_cuda and config.training.quantization_4bit:
         from transformers import BitsAndBytesConfig
 
-        compute_dtype: torch.dtype = torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
+        compute_dtype: torch.dtype = torch.bfloat16 if native_bf16 else torch.float16
         model_kwargs["quantization_config"] = BitsAndBytesConfig(
             load_in_4bit=True,
             bnb_4bit_quant_type=config.training.bnb_4bit_quant_type,
             bnb_4bit_use_double_quant=config.training.bnb_4bit_use_double_quant,
             bnb_4bit_compute_dtype=compute_dtype,
         )
+        model_kwargs["dtype"] = compute_dtype
         model_kwargs["device_map"] = "auto"
     elif has_cuda:
-        model_kwargs["dtype"] = torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
+        model_kwargs["dtype"] = torch.bfloat16 if native_bf16 else torch.float16
         model_kwargs["device_map"] = "auto"
     else:
         model_kwargs["dtype"] = torch.float32
