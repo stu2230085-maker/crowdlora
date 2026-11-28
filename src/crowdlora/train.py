@@ -176,7 +176,8 @@ def run_training(
 
         from crowdlora.rounds import prepare_warm_start_adapter, resolve_parent_adapter
 
-        parent_dir = resolve_parent_adapter(config)
+        parent_cache = ckpt_root.parent / "parent_cache"
+        parent_dir = resolve_parent_adapter(config, cache_dir=parent_cache)
         if parent_dir is not None:
             with tempfile.TemporaryDirectory() as ws_tmp:
                 warm_dir = prepare_warm_start_adapter(parent_dir, config=config, dest_dir=Path(ws_tmp))

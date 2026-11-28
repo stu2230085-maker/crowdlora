@@ -116,7 +116,9 @@ def resolve_parent_adapter(
     else:
         raise FileNotFoundError(f"Parent adapter not found: {parent_ref}")
 
-    extract_dir = cache_root / f"parent_r{config.round.id}_{zip_path.stem}_dir"
+    zip_sha = expected_sha or compute_file_sha256(zip_path)
+    zip_digest = zip_sha.split(":", 1)[-1][:16]
+    extract_dir = cache_root / f"parent_r{config.round.id}_{zip_digest}_dir"
     if not (extract_dir / "adapter_model.safetensors").is_file():
         if extract_dir.exists():
             shutil.rmtree(extract_dir)
