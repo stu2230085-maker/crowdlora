@@ -12,12 +12,15 @@ import pytest
 import torch
 from rich.console import Console
 from safetensors.torch import save_file
+from typer.testing import CliRunner
 
+from crowdlora.cli import app
 from crowdlora.config import AppConfig, load_config
 from crowdlora.consent import render_consent_disclosure
 from crowdlora.rounds import unpack_submission_zips
 from crowdlora.schema import DatasetRecord, DataSourceSummary, SubmissionMetadata
 from crowdlora.submit import (
+    SubmissionUploadError,
     submit_artifact,
     upload_bundle_anonymously,
     validate_anonymous_endpoint_url,
@@ -347,3 +350,172 @@ def test_gas_receiver_files_present_and_well_formed() -> None:
     assert "LockService.getScriptLock()" in code_gs
     assert "uploadType=resumable" in code_gs
     assert (gas_dir / "README.md").is_file()
+
+
+def _make_dummy_metadata(sample_count: int = 1) -> SubmissionMetadata:
+    return SubmissionMetadata(
+        config_hash="0" * 64,
+        base_model="Qwen/Qwen2.5-0.5B-Instruct",
+        sample_count=sample_count,
+        library_versions={"torch": "2.6.0"},
+        sources=[
+            DataSourceSummary(
+                source_name="wikipedia_ja",
+                license="CC-BY-4.0",
+                count=sample_count,
+                example_urls=["https://ja.wikipedia.org/wiki/Python"],
+            )
+        ],
+        licenses=["CC-BY-4.0"],
+    )
+
+
+def _write_valid_dataset_jsonl(path: Path) -> None:
+    record = DatasetRecord(
+        id="rec-gas-test-001",
+        lang="ja",
+        messages=[
+            {
+                "role": "user",
+                "content": "日本語の自然言語処理における形態素解析の役割について簡潔に説明してください。",
+            },
+            {
+                "role": "assistant",
+                "content": "形態素解析は、日本語の文を単語などの最小の意味単位（形態素）に分割し、品詞や活用形を特定する重要な前処理技術です。",
+            },
+        ],
+        source_url="https://ja.wikipedia.org/wiki/形態素解析",
+        source_name="wikipedia_ja",
+        license="CC-BY-4.0",
+    )
+    path.write_text(json.dumps(record.model_dump(mode="json"), ensure_ascii=False) + "\n", encoding="utf-8")
+
+
+def test_upload_bundle_anonymously_reports_google_login_redirect(tmp_path: Path) -> None:
+    bundle_zip = tmp_path / "bundle.zip"
+    bundle_zip.write_bytes(b"PK\x05\x06" + b"\x00" * 18)
+
+    transport = httpx.MockTransport(
+        lambda _request: httpx.Response(
+            302,
+            headers={
+                "Location": "https://accounts.google.com/ServiceLogin?service=wise&continue=https://script.google.com/"
+            },
+        )
+    )
+
+    with pytest.raises(RuntimeError) as exc_info:
+        upload_bundle_anonymously(
+            endpoint_url="https://script.google.com/macros/s/test-deploy-id/exec",
+            bundle_zip=bundle_zip,
+            submission_id="sub-login-redirect",
+            kind="dataset",
+            metadata=_make_dummy_metadata(),
+            transport=transport,
+        )
+
+    msg = str(exc_info.value)
+    assert "Disallowed GAS redirect target" in msg
+    assert "accounts.google.com" in msg
+    assert "Google Sign-In required" in msg
+    assert "Anyone" in msg
+    assert "全員" in msg
+    assert "@gmail.com" in msg
+
+
+def test_upload_bundle_anonymously_reports_non_json_html_error(tmp_path: Path) -> None:
+    bundle_zip = tmp_path / "bundle.zip"
+    bundle_zip.write_bytes(b"PK\x05\x06" + b"\x00" * 18)
+
+    transport = httpx.MockTransport(
+        lambda _request: httpx.Response(
+            404,
+            headers={"Content-Type": "text/html; charset=utf-8"},
+            text="<!doctype html><html><title>Page Not Found</title><body>Sorry, unable to open the file at this time.</body></html>",
+        )
+    )
+
+    with pytest.raises(RuntimeError) as exc_info:
+        upload_bundle_anonymously(
+            endpoint_url="https://script.google.com/macros/s/test-deploy-id/exec",
+            bundle_zip=bundle_zip,
+            submission_id="sub-html-error",
+            kind="dataset",
+            metadata=_make_dummy_metadata(),
+            transport=transport,
+        )
+
+    msg = str(exc_info.value)
+    assert "non-JSON response (HTML/Drive error)" in msg
+    assert "全員" in msg
+
+
+def test_submit_artifact_wraps_upload_error_preserving_backup_zip(tmp_path: Path) -> None:
+    config = load_config(REPO_ROOT / "config.yaml")
+    dataset_path = tmp_path / "cleaned.jsonl"
+    _write_valid_dataset_jsonl(dataset_path)
+
+    transport = httpx.MockTransport(
+        lambda _request: httpx.Response(
+            302,
+            headers={"Location": "https://accounts.google.com/ServiceLogin"},
+        )
+    )
+
+    bundle_dir = tmp_path / "submissions_out"
+    consent_path = tmp_path / "consent.json"
+
+    with pytest.raises(SubmissionUploadError) as exc_info:
+        submit_artifact(
+            config=config,
+            dataset_path=dataset_path,
+            bundle_dir=bundle_dir,
+            assume_yes=True,
+            via="anonymous",
+            anonymous_url_override="https://script.google.com/macros/s/test-deploy-id/exec",
+            consent_path=consent_path,
+            http_transport=transport,
+        )
+
+    err = exc_info.value
+    assert err.bundle_zip is not None
+    assert err.bundle_zip.is_file()
+    assert err.bundle_zip.parent == bundle_dir
+    assert "accounts.google.com" in str(err)
+
+
+def test_cli_submit_prints_backup_zip_on_upload_error(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    dataset_path = tmp_path / "cleaned.jsonl"
+    _write_valid_dataset_jsonl(dataset_path)
+    backup_zip = tmp_path / "sub-cli-backup.zip"
+    backup_zip.write_bytes(b"PK\x05\x06" + b"\x00" * 18)
+
+    def _raise_upload_error(**_kwargs: object) -> object:
+        raise SubmissionUploadError(
+            "Anonymous Google Drive submission failed: login required",
+            bundle_zip=backup_zip,
+        )
+
+    monkeypatch.setattr("crowdlora.cli.submit_artifact", _raise_upload_error)
+
+    runner = CliRunner()
+    result = runner.invoke(
+        app,
+        [
+            "submit",
+            "--dataset",
+            str(dataset_path),
+            "--config",
+            str(REPO_ROOT / "config.yaml"),
+            "--bundle-dir",
+            str(tmp_path / "out"),
+            "--via",
+            "anonymous",
+            "--yes",
+        ],
+    )
+
+    normalized = "".join(result.output.splitlines())
+    assert result.exit_code == 1
+    assert "検証済みローカルバックアップZIP:" in normalized
+    assert str(backup_zip) in normalized
