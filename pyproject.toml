@@ -17,17 +17,17 @@ dependencies = [
 [project.optional-dependencies]
 cpu = [
     "torch>=2.5.0",
-    "transformers>=4.51.0",
-    "peft>=0.15.0",
-    "trl>=0.16.0",
+    "transformers>=5.0.0",
+    "peft>=0.18.0",
+    "trl>=1.0.0",
     "datasets>=3.2.0",
     "accelerate>=1.4.0",
 ]
 cuda = [
     "torch>=2.5.0",
-    "transformers>=4.51.0",
-    "peft>=0.15.0",
-    "trl>=0.16.0",
+    "transformers>=5.0.0",
+    "peft>=0.18.0",
+    "trl>=1.0.0",
     "datasets>=3.2.0",
     "accelerate>=1.4.0",
     "bitsandbytes>=0.45.0 ; sys_platform == 'linux' or sys_platform == 'win32'",

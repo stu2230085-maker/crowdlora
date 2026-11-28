@@ -9,12 +9,15 @@ from pathlib import Path
 
 from crowdlora import __version__
 from crowdlora.config import AppConfig
+from crowdlora.hardware import supports_native_bf16
 from crowdlora.schema import (
     DatasetRecord,
     DataSourceSummary,
     SubmissionMetadata,
     utc_now_iso,
 )
+
+_supports_native_bf16 = supports_native_bf16
 
 
 def collect_library_versions() -> dict[str, str]:
@@ -136,13 +139,14 @@ def run_training(
     if tokenizer.pad_token is None:
         tokenizer.pad_token = tokenizer.eos_token
 
+    native_bf16 = _supports_native_bf16()
     quantization_config = None
     model_kwargs: dict[str, object] = {}
 
     if has_cuda and config.training.quantization_4bit:
         from transformers import BitsAndBytesConfig
 
-        compute_dtype = torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
+        compute_dtype = torch.bfloat16 if native_bf16 else torch.float16
         quantization_config = BitsAndBytesConfig(
             load_in_4bit=True,
             bnb_4bit_quant_type=config.training.bnb_4bit_quant_type,
@@ -150,9 +154,10 @@ def run_training(
             bnb_4bit_compute_dtype=compute_dtype,
         )
         model_kwargs["quantization_config"] = quantization_config
+        model_kwargs["dtype"] = compute_dtype
         model_kwargs["device_map"] = "auto"
     elif has_cuda:
-        model_kwargs["dtype"] = torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
+        model_kwargs["dtype"] = torch.bfloat16 if native_bf16 else torch.float16
         model_kwargs["device_map"] = "auto"
     else:
         model_kwargs["dtype"] = torch.float32
@@ -191,7 +196,7 @@ def run_training(
     effective_max_steps = (
         max_steps_override if max_steps_override is not None else config.training.max_steps
     )
-    use_bf16 = bool(has_cuda and torch.cuda.is_bf16_supported())
+    use_bf16 = bool(has_cuda and native_bf16)
     use_fp16 = bool(has_cuda and not use_bf16)
 
     sft_args = SFTConfig(
