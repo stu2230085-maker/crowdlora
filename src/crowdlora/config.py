@@ -96,6 +96,8 @@ class EvaluationSettings(BaseModel):
     batch_size: int = Field(default=2, gt=0)
     max_seq_length: int = Field(default=1024, gt=64)
     eval_after_train: bool = True
+    max_sample_count_cap: int = Field(default=200, gt=0)
+    private_eval_env_var: str = "CROWDLORA_PRIVATE_EVAL_FILE"
 
 
 class RoundSettings(BaseModel):

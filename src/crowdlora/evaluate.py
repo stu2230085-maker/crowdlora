@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import os
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -30,6 +31,7 @@ class EvalMetrics:
     eval_set_sha256: str
     domain_scores: dict[str, float] = field(default_factory=dict)
     domain_losses: dict[str, float] = field(default_factory=dict)
+    domain_sample_losses: dict[str, list[float]] = field(default_factory=dict)
     base_eval_score: float | None = None
     score_delta: float | None = None
 
@@ -57,9 +59,24 @@ def loss_to_score(loss: float) -> float:
     return 100.0 * math.exp(-clamped)
 
 
-def resolve_eval_path(config: AppConfig, eval_path: Path | None = None, config_dir: Path | None = None) -> Path:
+def resolve_eval_path(
+    config: AppConfig,
+    eval_path: Path | None = None,
+    config_dir: Path | None = None,
+    use_private_env: bool = True,
+) -> Path:
     if eval_path is not None:
         return eval_path
+    if use_private_env and config.evaluation.private_eval_env_var:
+        env_val = os.environ.get(config.evaluation.private_eval_env_var, "").strip()
+        if env_val:
+            priv_path = Path(env_val)
+            if not priv_path.is_file():
+                raise FileNotFoundError(
+                    f"Private evaluation file configured via {config.evaluation.private_eval_env_var} "
+                    f"not found: {priv_path}"
+                )
+            return priv_path
     rel = Path(config.evaluation.eval_file)
     if rel.is_file():
         return rel
@@ -154,6 +171,7 @@ def evaluate_loaded_model(
     total_tokens = 0
     domain_nll: dict[str, float] = {}
     domain_tokens: dict[str, int] = {}
+    domain_sample_losses: dict[str, list[float]] = {}
 
     tokenized = [_format_and_mask_record(rec, tokenizer, max_seq_length) for rec in records]
 
@@ -201,6 +219,7 @@ def evaluate_loaded_model(
                 total_tokens += row_tokens
                 domain_nll[rec.lang] = domain_nll.get(rec.lang, 0.0) + row_nll
                 domain_tokens[rec.lang] = domain_tokens.get(rec.lang, 0) + row_tokens
+                domain_sample_losses.setdefault(rec.lang, []).append(row_nll / row_tokens)
 
     if was_training:
         model.train()
@@ -228,6 +247,7 @@ def evaluate_loaded_model(
         eval_set_sha256=eval_set_sha256,
         domain_scores={k: round(v, 6) for k, v in domain_scores.items()},
         domain_losses={k: round(v, 6) for k, v in domain_losses.items()},
+        domain_sample_losses=domain_sample_losses,
     )
 
 

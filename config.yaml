@@ -47,6 +47,7 @@ cleaning:
   allowed_licenses:
     - "CC-BY-4.0"
     - "CC-BY-SA-4.0"
+    - "CC-BY-SA-3.0"
     - "ODC-BY-4.0"
     - "Apache-2.0"
     - "MIT"
@@ -55,7 +56,7 @@ cleaning:
     - "PSF-2.0"
 
 # 許可された収集元リスト（C++ 40% / Python 40% / 日本語 20%）
-# すべて robots.txt 許可済み・ライセンス明確・アカウント不要でランダムシャード取得可能
+# HFカード記載のオープンライセンス・robots.txt許可済み・アカウント不要（詳細は docs/licensing.md 参照）
 sources:
   - name: "cpp_codeforces_cots"
     kind: "hf_rows"
@@ -63,7 +64,7 @@ sources:
     dataset: "open-r1/codeforces-cots"
     dataset_config: "solutions_decontaminated"
     split: "train"
-    license: "ODC-BY-4.0"
+    license: "CC-BY-4.0"
     source_url_template: "https://huggingface.co/datasets/open-r1/codeforces-cots"
     weight: 0.40
 
@@ -83,7 +84,7 @@ sources:
     dataset: "open-r1/codeforces-cots"
     dataset_config: "solutions_py_decontaminated"
     split: "train"
-    license: "ODC-BY-4.0"
+    license: "CC-BY-4.0"
     source_url_template: "https://huggingface.co/datasets/open-r1/codeforces-cots"
     weight: 0.15
 
@@ -93,7 +94,7 @@ sources:
     dataset: "wikimedia/wikipedia"
     dataset_config: "20231101.ja"
     split: "train"
-    license: "CC-BY-SA-4.0"
+    license: "CC-BY-SA-3.0"
     source_url_template: "https://ja.wikipedia.org/wiki/"
     weight: 0.12
 
@@ -107,12 +108,14 @@ sources:
     source_url_template: "https://huggingface.co/datasets/llm-jp/llm-jp-instructions"
     weight: 0.08
 
-# 共通評価セット設定（全参加者・メンテナ共通のベンチマーク）
+# 共通評価セット設定（公開セルフチェック用 + メンテナ非公開ホールドアウト環境変数対応）
 evaluation:
   eval_file: "benchmarks/eval_set.jsonl"
   batch_size: 2
   max_seq_length: 1024
   eval_after_train: true
+  max_sample_count_cap: 200
+  private_eval_env_var: "CROWDLORA_PRIVATE_EVAL_FILE"
 
 # ラウンド制設定（Round 2 以降は前ラウンドの GitHub Release アダプターを引き継ぎます）
 round:

@@ -1,0 +1,37 @@
+# yaml-language-server: $schema=https://coderabbit.ai/integrations/schema.v2.json
+language: "ja-JP"
+early_access: false
+reviews:
+  profile: "assertive"
+  request_changes_workflow: false
+  high_level_summary: true
+  poem: false
+  review_status: true
+  collapse_walkthrough: false
+  path_filters:
+    - "!uv.lock"
+    - "!submissions/**"
+    - "!rounds/**"
+    - "!benchmarks/*.jsonl"
+  path_instructions:
+    - path: "src/**"
+      instructions: >-
+        セキュリティ最優先で確認してください:
+        (1) safetensors限定・pickle(.bin/.pt/.pkl)拒否が破られていないか、
+        (2) トークンやAPIキーのハードコードやログ漏洩がないか、
+        (3) 同意取得前のネットワーク送信や個人ファイル読み込みがないか、
+        (4) SSRF・Zip Slip・config_hash検証漏れがないか。
+    - path: "scripts/**"
+      instructions: >-
+        Linux (POSIX sh) と Windows (PowerShell 5.1/7) 両方で安全に動作するか、
+        チェックサム検証・固定タグ取得・同意前の大容量ダウンロード防止が守られているか確認してください。
+    - path: ".github/**"
+      instructions: >-
+        提出PRの変更範囲制限（submissions/以外の変更禁止）や権限最小化（contents: read等）が保たれているか確認してください。
+  auto_review:
+    enabled: true
+    drafts: false
+    base_branches:
+      - "main"
+chat:
+  auto_reply: true

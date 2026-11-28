@@ -98,23 +98,32 @@ round:
 
 ## 5. 品質ゲート・破滅的忘却対策・データ重複回避
 
-### 5.1 2段階の品質ゲート
-- **提出単位のゲート（`crowdlora merge --re-evaluate`）**:
+### 5.1 2段階の品質ゲート（非公開ホールドアウト・既定実測再評価・水増し耐性）
+- **2層評価セット運用**:
+  - 公開 `benchmarks/eval_set.jsonl` は参加者のローカル動作確認（セルフチェック）用とします。
+  - メンテナ本番マージでは、リポジトリ外で保管する非公開ホールドアウト評価セットを環境変数 `CROWDLORA_PRIVATE_EVAL_FILE`（または `--eval-file`）で指定し、公開ベンチマークへの過学習・暗記提出を排除します。
+- **提出単位のゲート（`crowdlora merge` の既定動作）**:
+  - `quality_gate=True` の既定状態では **常にメンテナ側で実測再評価** を実行し、`metadata.json` の自己申告スコアをそのまま信用しません（検証・デバッグ目的で自己申告を信頼したい場合のみ `--trust-reported-scores` を明示指定）。
   - ベースモデル $W_0$ だけでなく **親アダプター $M_{t-1}$ のスコアを上回ること**（$\text{eval\_score}(\theta_i) > \text{eval\_score}(M_{t-1})$）を合格条件にします。
+  - サンプル数による重み付けは上限付き対数スケール $\ln(1 + \min(N_i, N_{\text{cap}}))$（既定 $N_{\text{cap}} = 200$）を採用し、`sample_count` の水増しによるマージ支配を防止します。
 - **ラウンド公開ゲート（メンテナリリース判定）**:
   - マージ結果 $M_t$ の全体スコアが $M_{t-1}$ を上回ること。
-  - **ドメイン別劣化ガード**: `cpp`・`python`・`ja` の3ドメインのいずれか1つでも、前ラウンド比で **相対 1.0% 以上悪化** している場合は公開を見送り、`density` 調整または手法変更（`linear` / `ties` / `dare_ties`）を再比較します。
+  - **ドメイン別劣化ガード（ペアード・ブートストラップ付き）**: `cpp`・`python`・`ja` の各ドメインで点推定が `max_domain_regression_pct`（既定 1.0%）超の悪化を示した場合、サンプルごとの損失差に対して決定論的ペアード・ブートストラップ（95% 片側下限 > 0）を確認し、小規模ベンチマークでの単発ノイズによる誤棄却を抑えつつ実質的なドメイン劣化をブロックします。
 
-### 5.2 ラウンドごとのハイパラ調整と破滅的忘却の防止
+### 5.2 ラウンドごとのハイパラ調整と破滅的忘却の防止（GPUなしデータ提出の活用）
 - 複数ラウンドで同じ高学習率（`2e-4`）を続けると直近バッチへ過学習しやすくなるため、ラウンド進行に合わせて `training.learning_rate` を緩やかに減衰させます（目安: Round 1 = `2.0e-4` → Round 2 = `1.5e-4` → Round 3 = `1.0e-4` → Round 4+ = `7.0e-5`）。
-- 収集データの C++ (40%) / Python (40%) / 日本語 (20%) 比率を維持し、前ラウンドまでの提出者が集めた公開データ（GPUなしPCからの `submissions/datasets/*`）を少数ミックス（リプレイバッファ）することで忘却をさらに抑制できます。
+- GPU なし環境からの「データのみ提出（`submissions/datasets/*`）」は、以下のメンテナコマンドで検証・参加者横断の SHA-256 重複排除を行い、次ラウンドの破滅的忘却防止用リプレイバッファ（`work/replay.jsonl`）として活用します：
+  ```bash
+  uv run crowdlora fetch-submissions --category datasets --output work/pr_submissions
+  uv run crowdlora build-replay --submissions work/pr_submissions --output work/replay.jsonl
+  ```
+- 収集データの C++ (40%) / Python (40%) / 日本語 (20%) 比率を維持しつつ、GPU を持たない参加者には **Google Colab 無料枠（T4 16GB）** での LoRA 学習参加も併せて案内します。
 
 ### 5.3 収集データの重複回避とリポジトリ肥大化防止
-- **重複回避**: ラウンド終了時にメンテナが `rounds/round_001/manifest.json` へ採用済み提出物の `collection_seed` 一覧を記録し、次ラウンドの `collect` 時に既出シードを避ける（または `round_id` をシード空間のソルトに混ぜる）ようにします。
+- **重複回避**: ラウンド終了時にメンテナが `rounds/round_001/manifest.json` へ採用済み提出物のメタ情報を記録し、データ提出群は `crowdlora build-replay` によるコンテンツ指紋（SHA-256）で参加者横断の重複を排除します。
 - **Git リポジトリの容量管理**:
-  - `submissions/adapters/` に 35MB のアダプターが何十件も永続残留すると `git clone` が重くなります。
-  - 運用ルールとして、提出 PR は **ドラフト／候補 PR として受け取り、メンテナが PR ブランチから手元へフェッチして検証・マージを実行 → 最終マージ済みアダプター $M_t$ のみを GitHub Releases に公開し、提出 PR は「Merged in round-001」コメント付きでクローズ** する運用を推奨します。
-  - これにより、`main` ブランチの Git 履歴には巨大バイナリが一切蓄積されず、参加者の `scripts/run.sh` / `scripts/run.ps1` の初回取得も常に数秒で完了し続けます。
+  - バイナリ本体はすべて参加者フォークまたはメンテナの GitHub Releases へ分離し、`submissions/` PR は 5KB 未満の軽量ポインタのみとします。さらに CI で `submissions/` 変更 PR の他ファイル改変を禁止しています。
+  - 提出 PR はメンテナが `crowdlora fetch-submissions` で手元へ回収して検証・マージを実行し、最終マージ済みアダプター $M_t$（＋自動生成 `ATTRIBUTION.md`）を GitHub Releases に公開したうえで、提出 PR は「Merged in round-001」コメント付きでクローズする運用を推奨します。
 
 ---
 
@@ -122,8 +131,8 @@ round:
 
 以下の機能はすべて本リポジトリに実装・テスト済みです：
 
-1. `src/crowdlora/config.py`: `RoundSettings`（`id`, `parent_adapter_url`, `parent_adapter_sha256`, `parent_eval_score`, `merge_origin`, `max_domain_regression_pct`）
-2. `src/crowdlora/submit.py` & `src/crowdlora/remote.py`: 参加者フォーク GitHub Release へのバイナリアセットアップロード ＋ 軽量ポインタ PR（`manifest.json`、Git バイナリ肥大化 0 バイト）および SSRF / SHA-256 検証付きダウンローダ
+1. `src/crowdlora/config.py`: `RoundSettings` および `EvaluationSettings`（`max_sample_count_cap`, `private_eval_env_var`）
+2. `src/crowdlora/submit.py` & `src/crowdlora/remote.py`: 参加者フォーク GitHub Release へのバイナリアセットアップロード ＋ 軽量ポインタ PR（`manifest.json`、Git バイナリ肥大化 0 バイト）および SSRF / SHA-256 / Zip Slip 検証付きダウンローダ
 3. `src/crowdlora/train.py` & `src/crowdlora/rounds.py`: 親アダプターの SHA-256 検証・`lora_alpha` スケーリング整合・Warm-Start 引き継ぎ学習
-4. `src/crowdlora/merge.py` & `src/crowdlora/rounds.py`: 親アダプターからの積空間差分マージ（`parent_delta` + PEFT `merge_utils` + SVD 再圧縮）およびドメイン別劣化ガード
-5. `crowdlora fetch-submissions` & `crowdlora release --bump-config`: Open PR ポインタ回収、`main` 肥大化ゼロの GitHub Releases 公開、`rounds/round_NNN/manifest.json` 出力、`config.yaml` 自動更新
+4. `src/crowdlora/evaluate.py` & `src/crowdlora/merge.py`: 非公開ホールドアウト評価対応、既定実測再評価品質ゲート、上限付き対数重み、ペアード・ブートストラップ付きドメイン劣化ガード、`parent_delta` 積空間差分マージ
+5. `crowdlora fetch-submissions` / `build-replay` / `attribution` / `release --bump-config`: Open PR ポインタ回収、リプレイバッファ生成、`ATTRIBUTION.md` 同梱 GitHub Releases 公開、`rounds/round_NNN/manifest.json` 出力、`config.yaml` 自動更新

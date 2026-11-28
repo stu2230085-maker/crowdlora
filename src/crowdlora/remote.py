@@ -228,7 +228,7 @@ def safe_extract_zip(zip_path: Path, dest_dir: Path, max_total_bytes: int) -> Pa
             if info.is_dir():
                 continue
             member_path = (resolved_dest / info.filename).resolve()
-            if not str(member_path).startswith(str(resolved_dest) + "/") and member_path != resolved_dest:
+            if not member_path.is_relative_to(resolved_dest):
                 raise ValueError(f"Zip Slip traversal blocked for archive entry: {info.filename!r}")
             total_extracted += info.file_size
             if total_extracted > max_total_bytes:

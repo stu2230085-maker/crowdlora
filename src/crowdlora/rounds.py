@@ -14,16 +14,18 @@ from typing import Literal
 import httpx
 import yaml
 
+from crowdlora.clean import _fingerprint
 from crowdlora.config import AppConfig
 from crowdlora.remote import (
     compute_file_sha256,
     download_verified_release_asset,
     safe_extract_zip,
 )
-from crowdlora.schema import SubmissionMetadata, utc_now_iso
+from crowdlora.schema import DatasetRecord, SubmissionMetadata, utc_now_iso
 from crowdlora.verify import (
     MAX_ADAPTER_BYTES,
     SubmissionVerificationError,
+    verify_dataset_submission_dir,
     verify_submission_dir,
 )
 
@@ -54,10 +56,22 @@ class RoundReleaseResult:
     bundle_sha256: str
     asset_url: str | None
     round_manifest_path: Path
+    attribution_path: Path | None = None
     config_bumped: bool = False
     next_round_id: int | None = None
     eval_score: float | None = None
     notes: list[str] = field(default_factory=list)
+
+
+@dataclass
+class ReplayBuildReport:
+    output_path: Path
+    accepted_dirs: list[Path] = field(default_factory=list)
+    rejected: list[tuple[Path, str]] = field(default_factory=list)
+    total_records: int = 0
+    unique_records: int = 0
+    duplicates_removed: int = 0
+    counts_by_lang: dict[str, int] = field(default_factory=dict)
 
 
 def _scrub_token(text: str, token: str | None) -> str:
@@ -447,6 +461,150 @@ def _upload_github_release_asset(
         raise RuntimeError(f"GitHub Release upload failed: {_scrub_token(str(exc), token)}") from None
 
 
+def generate_attribution_markdown(
+    metadata: SubmissionMetadata,
+    round_id: int | None = None,
+    release_tag: str | None = None,
+) -> str:
+    """Generate ATTRIBUTION.md from verified SubmissionMetadata sources and licenses."""
+    has_share_alike = any("SA" in lic.upper() for lic in metadata.licenses)
+    heading = f"# CrowdLoRA Attribution ({release_tag})" if release_tag else "# CrowdLoRA Attribution"
+
+    lines = [
+        heading,
+        "",
+        "本ドキュメントは、マージ済み LoRA アダプターの学習に利用したベースモデルおよび公開データセットの帰属表示（Attribution）一覧です。",
+        "ライセンス方針の詳細はリポジトリの `docs/licensing.md` を参照してください。",
+        "",
+        "## モデル・ビルド情報",
+        "",
+        f"- **Base Model**: `{metadata.base_model}`",
+        f"- **Config Hash**: `{metadata.config_hash}`",
+        f"- **Total Training Samples**: {metadata.sample_count}",
+        f"- **Included Licenses**: {', '.join(f'`{lic}`' for lic in metadata.licenses) if metadata.licenses else 'N/A'}",
+        f"- **Generated At**: `{metadata.created_at}`",
+    ]
+    if round_id is not None:
+        lines.insert(8, f"- **Round**: {round_id}")
+
+    if has_share_alike:
+        lines.extend(
+            [
+                "",
+                "## ShareAlike (CC-BY-SA) データセットに関する注記",
+                "",
+                "本ラウンドの学習データには `CC-BY-SA` 系ライセンスの公開テキスト（例: Wikipedia）が含まれます。",
+                "再配布を行う際は、本 `ATTRIBUTION.md` および各原典ライセンス表記を保持してください。",
+            ]
+        )
+
+    lines.extend(
+        [
+            "",
+            "## 学習データソース一覧",
+            "",
+            "| Source Name | License | Samples | Reference URLs |",
+            "| --- | --- | ---: | --- |",
+        ]
+    )
+    for src in sorted(metadata.sources, key=lambda s: (s.source_name, s.license)):
+        urls = ", ".join(src.example_urls[:3]) if src.example_urls else "-"
+        lines.append(f"| `{src.source_name}` | `{src.license}` | {src.count} | {urls} |")
+
+    lines.append("")
+    return "\n".join(lines)
+
+
+def discover_dataset_submission_dirs(submissions_root: Path) -> list[Path]:
+    """Find candidate dataset submission directories (local or pointer manifests) under submissions_root."""
+    if not submissions_root.is_dir():
+        raise FileNotFoundError(f"Dataset submissions directory not found: {submissions_root}")
+
+    if (
+        (submissions_root / "data_metadata.json").is_file()
+        or (submissions_root / "dataset.jsonl").is_file()
+    ):
+        return [submissions_root]
+
+    datasets_subdir = submissions_root / "datasets"
+    if datasets_subdir.is_dir():
+        return [
+            p
+            for p in sorted(datasets_subdir.iterdir())
+            if p.is_dir() and not p.name.startswith(".")
+        ]
+
+    return [
+        p
+        for p in sorted(submissions_root.iterdir())
+        if p.is_dir() and not p.name.startswith(".") and p.name != "adapters"
+    ]
+
+
+def build_replay_dataset(
+    config: AppConfig,
+    submissions_root: Path,
+    output_path: Path,
+    max_samples: int | None = None,
+    cache_dir: Path | None = None,
+    http_transport: httpx.BaseTransport | None = None,
+) -> ReplayBuildReport:
+    """Verify & merge GPU-less dataset submissions into a deduplicated cross-round replay JSONL."""
+    report = ReplayBuildReport(output_path=output_path)
+    candidate_dirs = discover_dataset_submission_dirs(submissions_root)
+    if not candidate_dirs:
+        raise ValueError(f"No dataset submission directories found under {submissions_root}")
+
+    expected_hash = config.compute_hash()
+    seen_hashes: set[str] = set()
+    kept_records: list[DatasetRecord] = []
+
+    for cand in candidate_dirs:
+        try:
+            verified = verify_dataset_submission_dir(
+                cand,
+                config=config,
+                expected_config_hash=expected_hash,
+                cache_dir=cache_dir,
+                http_transport=http_transport,
+            )
+        except SubmissionVerificationError as exc:
+            report.rejected.append((cand, str(exc)))
+            continue
+
+        report.accepted_dirs.append(cand)
+        jsonl_path = (verified.resolved_path or verified.path) / "dataset.jsonl"
+        for line in jsonl_path.read_text(encoding="utf-8").splitlines():
+            stripped = line.strip()
+            if not stripped:
+                continue
+            rec = DatasetRecord.model_validate(json.loads(stripped))
+            report.total_records += 1
+            fp = _fingerprint(rec)
+            if fp in seen_hashes:
+                report.duplicates_removed += 1
+                continue
+            seen_hashes.add(fp)
+            kept_records.append(rec)
+
+    if not kept_records:
+        raise ValueError(
+            f"No valid dataset records remained after verification (rejected dirs: {len(report.rejected)})."
+        )
+
+    if max_samples is not None and max_samples > 0:
+        kept_records = kept_records[:max_samples]
+
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    with output_path.open("w", encoding="utf-8") as fout:
+        for rec in kept_records:
+            fout.write(json.dumps(rec.model_dump(mode="json"), ensure_ascii=False) + "\n")
+            report.counts_by_lang[rec.lang] = report.counts_by_lang.get(rec.lang, 0) + 1
+
+    report.unique_records = len(kept_records)
+    return report
+
+
 def publish_round_release(
     config: AppConfig,
     merged_adapter_dir: Path,
@@ -458,7 +616,7 @@ def publish_round_release(
     token: str | None = None,
     http_transport: httpx.BaseTransport | None = None,
 ) -> RoundReleaseResult:
-    """Package verified merged adapter into GitHub Release (never Git main) and optionally bump config.yaml."""
+    """Package verified merged adapter (+ ATTRIBUTION.md) into GitHub Release and optionally bump config.yaml."""
     verified = verify_submission_dir(
         merged_adapter_dir,
         config=config,
@@ -471,13 +629,20 @@ def publish_round_release(
 
     bundle_dir.mkdir(parents=True, exist_ok=True)
     bundle_zip = bundle_dir / zip_name
+    attribution_md = generate_attribution_markdown(meta, round_id=round_id, release_tag=tag)
 
     with tempfile.TemporaryDirectory() as tmp_str:
         stage = Path(tmp_str)
         for fname in ("adapter_model.safetensors", "adapter_config.json", "metadata.json"):
             shutil.copy2(verified.adapter_dir / fname, stage / fname)
+        (stage / "ATTRIBUTION.md").write_text(attribution_md, encoding="utf-8")
         with zipfile.ZipFile(bundle_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-            for fname in ("adapter_model.safetensors", "adapter_config.json", "metadata.json"):
+            for fname in (
+                "adapter_model.safetensors",
+                "adapter_config.json",
+                "metadata.json",
+                "ATTRIBUTION.md",
+            ):
                 zf.write(stage / fname, arcname=fname)
 
     bundle_sha = compute_file_sha256(bundle_zip)
@@ -493,6 +658,7 @@ def publish_round_release(
             f"- **Eval Score**: {meta.eval_score if meta.eval_score is not None else 'N/A'}\n"
             f"- **SHA-256**: `{bundle_sha}`\n"
             f"- **Licenses**: {', '.join(meta.licenses)}\n"
+            f"- **Attribution**: Included as `ATTRIBUTION.md` inside `{zip_name}`\n"
         )
         asset_url = _upload_github_release_asset(
             github_repo=config.repository.github_repo,
@@ -517,6 +683,9 @@ def publish_round_release(
 
     round_dir = rounds_dir / f"round_{round_id:03d}"
     round_dir.mkdir(parents=True, exist_ok=True)
+    attribution_path = round_dir / "ATTRIBUTION.md"
+    attribution_path.write_text(attribution_md, encoding="utf-8")
+
     manifest_path = round_dir / "manifest.json"
     manifest_payload = {
         "round_id": round_id,
@@ -532,6 +701,7 @@ def publish_round_release(
         "asset_url": asset_url,
         "asset_sha256": bundle_sha,
         "asset_size_bytes": bundle_zip.stat().st_size,
+        "attribution_file": "ATTRIBUTION.md",
         "created_at": utc_now_iso(),
     }
     manifest_path.write_text(
@@ -572,6 +742,7 @@ def publish_round_release(
         bundle_sha256=bundle_sha,
         asset_url=asset_url,
         round_manifest_path=manifest_path,
+        attribution_path=attribution_path,
         config_bumped=config_bumped,
         next_round_id=next_round_id,
         eval_score=meta.eval_score,

@@ -51,6 +51,7 @@ ALLOWED_ADAPTER_FILENAMES = {
     "adapter_model.safetensors",
     "adapter_config.json",
     "metadata.json",
+    "ATTRIBUTION.md",
     "README.md",
 }
 
