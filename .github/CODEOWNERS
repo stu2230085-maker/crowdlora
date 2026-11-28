@@ -1,0 +1,9 @@
+# Critical entrypoints, core source code, config, and CI workflows require maintainer review
+/scripts/ @stu2230085-maker
+/src/ @stu2230085-maker
+/config.yaml @stu2230085-maker
+/.github/ @stu2230085-maker
+/pyproject.toml @stu2230085-maker
+/uv.lock @stu2230085-maker
+/benchmarks/ @stu2230085-maker
+/notebooks/ @stu2230085-maker

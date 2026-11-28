@@ -21,14 +21,21 @@ from crowdlora.consent import (
     revoke_consent,
 )
 from crowdlora.evaluate import run_evaluation
+from crowdlora.hardware import detect_hardware
 from crowdlora.merge import (
     DEFAULT_COMPARE_METHODS,
     MergeMethod,
     discover_candidate_dirs,
     merge_submissions,
 )
-from crowdlora.rounds import fetch_open_submission_prs, publish_round_release
+from crowdlora.rounds import (
+    build_replay_dataset,
+    fetch_open_submission_prs,
+    generate_attribution_markdown,
+    publish_round_release,
+)
 from crowdlora.runner import run_participant_pipeline
+from crowdlora.schema import SubmissionMetadata
 from crowdlora.submit import resolve_github_token, submit_artifact
 from crowdlora.train import run_training
 from crowdlora.verify import (
@@ -293,7 +300,15 @@ def consent(
     ] = False,
     accept: Annotated[
         bool,
-        typer.Option("--accept", help="同意内容を表示して同意プロンプトを実行する"),
+        typer.Option("--accept", help="未同意の場合に同意内容を表示して同意プロンプトを実行する"),
+    ] = False,
+    mode: Annotated[
+        str,
+        typer.Option("--mode", help="表示モード ('auto', 'train', 'collect_only')"),
+    ] = "auto",
+    yes: Annotated[
+        bool,
+        typer.Option("--yes", "-y", help="対話プロンプトなしで同意を記録する（--accept併用）"),
     ] = False,
 ) -> None:
     """収集・送信ポリシーの表示、同意状態の確認、または同意の撤回を行う。"""
@@ -306,17 +321,28 @@ def consent(
             console.print("[yellow]保存済みの同意レコードはありませんでした。[/yellow]")
         return
 
-    render_consent_disclosure(cfg, mode="train", console=console)
+    if mode not in ("auto", "train", "collect_only"):
+        console.print("[bold red]--mode は 'auto', 'train', 'collect_only' のいずれかを指定してください。[/bold red]")
+        raise typer.Exit(code=1)
+
+    resolved_mode = detect_hardware().recommended_mode if mode == "auto" else mode
+
+    if accept:
+        if has_valid_consent(cfg):
+            console.print("[bold green]現在の設定に対する同意状態: 同意済み[/bold green]")
+            return
+        try:
+            ensure_consent(cfg, mode=resolved_mode, assume_yes=yes, console=console)
+        except ConsentDeclinedError as exc:
+            console.print(f"[yellow]{exc}[/yellow]")
+            raise typer.Exit(code=2) from None
+        return
+
+    render_consent_disclosure(cfg, mode=resolved_mode, console=console)
     if has_valid_consent(cfg):
         console.print("[bold green]現在の設定に対する同意状態: 同意済み[/bold green]")
     else:
         console.print("[bold yellow]現在の設定に対する同意状態: 未同意[/bold yellow]")
-        if accept:
-            try:
-                ensure_consent(cfg, mode="train", console=console)
-            except ConsentDeclinedError as exc:
-                console.print(f"[yellow]{exc}[/yellow]")
-                raise typer.Exit(code=2) from None
 
 
 @app.command()
@@ -386,7 +412,7 @@ def evaluate_cmd(
     ] = DEFAULT_CONFIG_PATH,
     eval_file: Annotated[
         Path | None,
-        typer.Option("--eval-file", "-e", help="Override path to shared evaluation JSONL"),
+        typer.Option("--eval-file", "-e", help="Override path to evaluation JSONL (or set CROWDLORA_PRIVATE_EVAL_FILE)"),
     ] = None,
     update_metadata: Annotated[
         bool,
@@ -461,15 +487,25 @@ def merge(
     ] = 0.5,
     quality_gate: Annotated[
         bool,
-        typer.Option("--quality-gate/--no-quality-gate", help="Automatically exclude adapters worse than base model"),
+        typer.Option("--quality-gate/--no-quality-gate", help="Automatically exclude adapters worse than reference"),
     ] = True,
     baseline_score: Annotated[
         float | None,
-        typer.Option("--baseline-score", help="Optional explicit base model eval score for lightweight quality gate"),
+        typer.Option("--baseline-score", help="Optional explicit reference score when --trust-reported-scores is set"),
     ] = None,
     re_evaluate: Annotated[
         bool,
-        typer.Option("--re-evaluate", help="Freshly evaluate base model and all candidates on shared benchmark"),
+        typer.Option(
+            "--re-evaluate",
+            help="Force live re-evaluation (already enabled by default whenever --quality-gate is active)",
+        ),
+    ] = False,
+    trust_reported_scores: Annotated[
+        bool,
+        typer.Option(
+            "--trust-reported-scores",
+            help="Opt out of default live re-evaluation and trust self-reported metadata.json scores (not recommended for public PRs)",
+        ),
     ] = False,
     compare: Annotated[
         bool,
@@ -477,7 +513,10 @@ def merge(
     ] = False,
     eval_file: Annotated[
         Path | None,
-        typer.Option("--eval-file", help="Optional override path to shared evaluation JSONL"),
+        typer.Option(
+            "--eval-file",
+            help="Optional private/override evaluation JSONL path (also auto-reads CROWDLORA_PRIVATE_EVAL_FILE env var)",
+        ),
     ] = None,
     report_out: Annotated[
         Path | None,
@@ -485,10 +524,10 @@ def merge(
     ] = None,
     allow_cpu: Annotated[
         bool,
-        typer.Option("--allow-cpu", help="Allow CPU execution when --re-evaluate or --compare is enabled"),
+        typer.Option("--allow-cpu", help="Allow CPU execution for live evaluation"),
     ] = False,
 ) -> None:
-    """メンテナ専用: 提出物を検証・品質ゲート選別し、PEFT add_weighted_adapterで重み付けマージする。"""
+    """メンテナ専用: 提出物を検証・実測再評価品質ゲートで選別し、PEFT add_weighted_adapterで重み付けマージする。"""
     cfg = load_config(config_path)
     candidates = discover_candidate_dirs(submissions_dir)
     if not candidates:
@@ -509,11 +548,16 @@ def merge(
         baseline_eval_score=baseline_score,
         quality_gate=quality_gate,
         re_evaluate=re_evaluate,
+        trust_reported_scores=trust_reported_scores,
         compare_methods=compare_list,
         eval_path=eval_file,
         allow_cpu=allow_cpu,
         comparison_report_path=effective_report,
     )
+
+    if report.eval_file_used:
+        sha_short = (report.eval_set_sha256 or "")[:12]
+        console.print(f"[cyan]Live eval set:[/cyan] {report.eval_file_used} (sha256={sha_short}...)")
 
     cand_table = Table(title=f"Candidate Verification & Quality Gate -> {output_dir}")
     cand_table.add_column("Candidate", style="cyan")
@@ -614,6 +658,72 @@ def fetch_submissions_cmd(
     console.print(table)
 
 
+@app.command(name="build-replay")
+def build_replay_cmd(
+    submissions_dir: Annotated[
+        Path,
+        typer.Option("--submissions", "-s", help="Directory containing fetched dataset submissions"),
+    ] = Path("work/pr_submissions"),
+    output_path: Annotated[
+        Path,
+        typer.Option("--output", "-o", help="Output deduplicated replay JSONL path"),
+    ] = Path("work/replay.jsonl"),
+    max_samples: Annotated[
+        int | None,
+        typer.Option("--max-samples", "-n", help="Optional maximum number of replay records to keep"),
+    ] = None,
+    config_path: Annotated[
+        Path,
+        typer.Option("--config", "-c", help="Path to config.yaml"),
+    ] = DEFAULT_CONFIG_PATH,
+) -> None:
+    """メンテナ専用: GPUなし環境のデータ提出を検証・参加者横断重複排除してリプレイJSONLを生成する。"""
+    cfg = load_config(config_path)
+    report = build_replay_dataset(
+        config=cfg,
+        submissions_root=submissions_dir,
+        output_path=output_path,
+        max_samples=max_samples,
+    )
+    table = Table(title=f"Replay Buffer Built -> {report.output_path}")
+    table.add_column("Metric", style="cyan")
+    table.add_column("Value", justify="right")
+    table.add_row("Accepted dataset submissions", str(len(report.accepted_dirs)))
+    table.add_row("Rejected dataset submissions", str(len(report.rejected)))
+    table.add_row("Total verified records", str(report.total_records))
+    table.add_row("Cross-participant duplicates removed", str(report.duplicates_removed))
+    table.add_row("Unique replay records written", f"[bold green]{report.unique_records}[/bold green]")
+    for lang, cnt in sorted(report.counts_by_lang.items()):
+        table.add_row(f"Domain ({lang})", str(cnt))
+    console.print(table)
+
+
+@app.command()
+def attribution(
+    adapter_dir: Annotated[
+        Path,
+        typer.Argument(help="Adapter directory containing metadata.json"),
+    ],
+    output: Annotated[
+        Path | None,
+        typer.Option("--output", "-o", help="Optional output path for ATTRIBUTION.md (prints to stdout if omitted)"),
+    ] = None,
+) -> None:
+    """アダプターの metadata.json から帰属表示ドキュメント (ATTRIBUTION.md) を生成する。"""
+    meta_path = adapter_dir / "metadata.json"
+    if not meta_path.is_file():
+        console.print(f"[bold red]metadata.json not found in {adapter_dir}[/bold red]")
+        raise typer.Exit(code=1)
+    meta = SubmissionMetadata.model_validate(json.loads(meta_path.read_text(encoding="utf-8")))
+    md = generate_attribution_markdown(meta)
+    if output is not None:
+        output.parent.mkdir(parents=True, exist_ok=True)
+        output.write_text(md, encoding="utf-8")
+        console.print(f"[bold green]Generated attribution file:[/bold green] {output}")
+    else:
+        console.print(md)
+
+
 @app.command()
 def release(
     adapter_dir: Annotated[
@@ -641,7 +751,7 @@ def release(
         typer.Option("--bump-config", help="Automatically update config.yaml for next round (parent_delta)"),
     ] = False,
 ) -> None:
-    """メンテナ専用: マージ済みアダプターを GitHub Releases へ公開し、次ラウンド用に config.yaml を更新する。"""
+    """メンテナ専用: マージ済みアダプター(+ATTRIBUTION.md)を GitHub Releases へ公開し、次ラウンド用に config.yaml を更新する。"""
     cfg = load_config(config_path)
     token = resolve_github_token(interactive_login=publish, console=console) if publish else None
     res = publish_round_release(
@@ -655,10 +765,12 @@ def release(
         token=token,
     )
     console.print(f"[bold green]Round {res.round_id} Release Ready ({res.release_tag})[/bold green]")
-    console.print(f"  ZIP     : {res.bundle_zip}")
-    console.print(f"  SHA-256 : {res.bundle_sha256}")
-    console.print(f"  URL     : {res.asset_url or 'N/A'}")
-    console.print(f"  Manifest: {res.round_manifest_path}")
+    console.print(f"  ZIP        : {res.bundle_zip}")
+    console.print(f"  SHA-256    : {res.bundle_sha256}")
+    console.print(f"  URL        : {res.asset_url or 'N/A'}")
+    console.print(f"  Manifest   : {res.round_manifest_path}")
+    if res.attribution_path:
+        console.print(f"  Attribution: {res.attribution_path}")
     for note in res.notes:
         console.print(f"  [cyan]*[/cyan] {note}")
 

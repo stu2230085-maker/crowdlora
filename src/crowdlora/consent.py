@@ -96,7 +96,10 @@ def render_consent_disclosure(
     """Display exact transparent disclosure of what is collected, never collected, and uploaded."""
     out = console or Console()
 
-    src_table = Table(title="1. 収集する公開教材（ライセンス明確・robots.txt遵守）", expand=True)
+    src_table = Table(
+        title="1. 収集する公開教材（HFカード記載ライセンス・robots.txt遵守 / 詳細: docs/licensing.md）",
+        expand=True,
+    )
     src_table.add_column("収集元", style="cyan")
     src_table.add_column("分野", style="magenta")
     src_table.add_column("ライセンス", style="green")
@@ -106,6 +109,11 @@ def render_consent_disclosure(
         src_table.add_row(src.name, src.lang, src.license, origin)
 
     if mode == "train":
+        download_desc = (
+            "  - CUDA対応 PyTorch / 学習ライブラリ（約 3〜4 GB、初回のみ）\n"
+            f"  - ベースモデル `{config.base_model}`（約 3.5 GB、Hugging Face 公開キャッシュへ保存）\n"
+            "  - 公開教材テキスト（数 MB）"
+        )
         upload_desc = (
             f"  - 送信先: GitHub 公開リポジトリ `https://github.com/{config.repository.github_repo}` への軽量ポインタ Pull Request\n"
             "  - 重みファイルの配置先: 参加者フォーク上の GitHub Release アセット（Git履歴肥大化ゼロ・公開無料枠）\n"
@@ -116,6 +124,9 @@ def render_consent_disclosure(
             "      4) `metadata.json`（config_hash、サンプル数、評価スコア、ライブラリバージョン、収集元とライセンス、作成日時 → PRへ記載）"
         )
     else:
+        download_desc = (
+            "  - 公開教材テキストのみ（数 MB・巨大な CUDA PyTorch やベースモデルはダウンロードしません）"
+        )
         upload_desc = (
             f"  - 送信先: GitHub 公開リポジトリ `https://github.com/{config.repository.github_repo}` への軽量ポインタ Pull Request\n"
             "  - データ本体の配置先: 参加者フォーク上の GitHub Release アセット（Git履歴肥大化ゼロ）\n"
@@ -130,10 +141,12 @@ def render_consent_disclosure(
         "[bold]■ 絶対に収集・送信しないもの[/bold]\n"
         "  - あなたのローカルファイル、チャット履歴、ブラウザ履歴、個人メモ\n"
         "  - 環境変数、APIキー、認証トークン、SSH鍵、OSユーザー名やローカルパス\n\n"
+        "[bold]■ 同意後にダウンロードされる目安サイズ[/bold]\n"
+        f"{download_desc}\n\n"
         "[bold]■ どこに何を送るか[/bold]\n"
         f"{upload_desc}\n\n"
         f"[bold]■ 設定ハッシュ[/bold]: `{config.compute_hash()}`\n"
-        "[dim]※ 同意しない場合、外部への提出・送信は一切行われずに終了します。[/dim]"
+        "[dim]※ 同意しない場合、大容量ダウンロードや外部への提出・送信は一切行われずに終了します。[/dim]"
     )
 
     out.print(Panel(body, title="データ収集・送信ポリシー確認", border_style="yellow"))

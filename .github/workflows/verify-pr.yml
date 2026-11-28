@@ -18,6 +18,29 @@ jobs:
         with:
           fetch-depth: 0
 
+      - name: Restrict submission PR scope (PRs touching submissions/ must not modify other files)
+        if: github.event_name == 'pull_request'
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          set -e
+          CHANGED_FILES=$(git diff --name-only "origin/${BASE_REF}...HEAD")
+          if [ -z "$CHANGED_FILES" ]; then
+            exit 0
+          fi
+          TOUCHES_SUBMISSIONS=$(printf '%s\n' "$CHANGED_FILES" | grep -E '^submissions/' || true)
+          if [ -n "$TOUCHES_SUBMISSIONS" ]; then
+            OUTSIDE=$(printf '%s\n' "$CHANGED_FILES" | grep -vE '^submissions/' || true)
+            if [ -n "$OUTSIDE" ]; then
+              echo "ERROR: Submission PRs modifying submissions/ must NOT modify files outside submissions/:"
+              echo "$OUTSIDE"
+              exit 1
+            fi
+          fi
+
+      - name: Validate launcher POSIX shell syntax
+        run: sh -n scripts/run.sh
+
       - name: Install uv
         uses: astral-sh/setup-uv@v5
         with:
@@ -60,16 +83,16 @@ jobs:
           PR_AUTHOR: ${{ github.event.pull_request.user.login }}
         run: |
           set -e
-          OWNER_FLAG=""
-          if [ -n "$PR_AUTHOR" ]; then
-            OWNER_FLAG="--expected-owner $PR_AUTHOR"
-          fi
           for category in adapters datasets; do
             if [ -d "submissions/$category" ]; then
               for d in submissions/$category/*; do
                 if [ -d "$d" ]; then
                   echo "Verifying $d ..."
-                  uv run crowdlora verify "$d" $OWNER_FLAG
+                  if [ -n "$PR_AUTHOR" ]; then
+                    uv run crowdlora verify "$d" --expected-owner "$PR_AUTHOR"
+                  else
+                    uv run crowdlora verify "$d"
+                  fi
                 fi
               done
             fi
@@ -78,7 +101,11 @@ jobs:
             for d in submissions/*; do
               if [ -d "$d" ] && [ "$(basename "$d")" != "adapters" ] && [ "$(basename "$d")" != "datasets" ]; then
                 echo "Verifying $d ..."
-                uv run crowdlora verify "$d" $OWNER_FLAG
+                if [ -n "$PR_AUTHOR" ]; then
+                  uv run crowdlora verify "$d" --expected-owner "$PR_AUTHOR"
+                else
+                  uv run crowdlora verify "$d"
+                fi
               fi
             done
           fi

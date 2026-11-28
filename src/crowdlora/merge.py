@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import math
+import random
 import shutil
 import tempfile
 from dataclasses import dataclass, field
@@ -58,6 +59,8 @@ class MergeReport:
     parent_eval_score: float | None = None
     merged_eval_score: float | None = None
     merge_origin: Literal["zero", "parent_delta"] = "zero"
+    eval_file_used: str | None = None
+    eval_set_sha256: str | None = None
     method_comparisons: list[MethodEvalResult] = field(default_factory=list)
 
 
@@ -73,16 +76,51 @@ def check_domain_regression(
     candidate_domains: dict[str, float],
     reference_domains: dict[str, float],
     max_regression_pct: float,
+    candidate_sample_losses: dict[str, list[float]] | None = None,
+    reference_sample_losses: dict[str, list[float]] | None = None,
+    bootstrap_resamples: int = 1000,
+    bootstrap_alpha: float = 0.05,
+    bootstrap_seed: int = 42,
 ) -> tuple[bool, list[str]]:
-    """Return (is_ok, regressed_domain_names) against reference domain scores."""
+    """Return (is_ok, regressed_domain_names) against reference domain scores.
+
+    When paired per-sample losses (n >= 2) are provided, uses a deterministic paired bootstrap
+    lower bound so small-sample outlier noise does not cause spurious rejections unless the
+    (1 - bootstrap_alpha) one-sided lower bound of per-sample loss increase is > 0.
+    """
     regressed: list[str] = []
+    rng = random.Random(bootstrap_seed)
     for lang, ref_score in sorted(reference_domains.items()):
         if ref_score <= 0 or lang not in candidate_domains:
             continue
         cand_score = candidate_domains[lang]
         drop_pct = ((ref_score - cand_score) / ref_score) * 100.0
-        if drop_pct > max_regression_pct:
-            regressed.append(f"{lang}(-{drop_pct:.2f}%)")
+        if drop_pct <= max_regression_pct:
+            continue
+
+        if (
+            candidate_sample_losses is not None
+            and reference_sample_losses is not None
+            and lang in candidate_sample_losses
+            and lang in reference_sample_losses
+        ):
+            c_losses = candidate_sample_losses[lang]
+            r_losses = reference_sample_losses[lang]
+            n = len(c_losses)
+            if n >= 2 and n == len(r_losses):
+                diffs = [c - r for c, r in zip(c_losses, r_losses, strict=True)]
+                boot_means: list[float] = []
+                for _ in range(bootstrap_resamples):
+                    total_d = 0.0
+                    for _ in range(n):
+                        total_d += diffs[rng.randrange(n)]
+                    boot_means.append(total_d / n)
+                boot_means.sort()
+                ci_low_idx = max(0, min(len(boot_means) - 1, int(bootstrap_alpha * len(boot_means))))
+                if boot_means[ci_low_idx] <= 0.0:
+                    continue
+
+        regressed.append(f"{lang}(-{drop_pct:.2f}%)")
     return len(regressed) == 0, regressed
 
 
@@ -90,8 +128,13 @@ def compute_adapter_weights(
     submissions: list[VerifiedSubmission],
     baseline_eval_score: float | None = None,
     quality_gate: bool = True,
+    max_sample_count_cap: int = 200,
 ) -> tuple[list[VerifiedSubmission], list[float], list[tuple[Path, str]]]:
-    """Enforce quality gate (exclude adapters worse than baseline/parent) and compute normalized weights."""
+    """Enforce quality gate (exclude adapters worse than baseline/parent) and compute normalized weights.
+
+    Uses capped logarithmic sample weighting (`log1p(min(sample_count, max_sample_count_cap))`)
+    so inflated self-reported sample_count values cannot dominate merge weights.
+    """
     eligible: list[VerifiedSubmission] = []
     ref_baselines: list[float | None] = []
     gated_out: list[tuple[Path, str]] = []
@@ -109,7 +152,7 @@ def compute_adapter_weights(
                 gated_out.append(
                     (
                         sub.path,
-                        "Quality gate: missing eval_score (run `crowdlora eval --update-metadata` or `--re-evaluate`)",
+                        "Quality gate: missing eval_score (run `crowdlora eval --update-metadata` or live merge eval)",
                     )
                 )
                 continue
@@ -117,7 +160,7 @@ def compute_adapter_weights(
                 gated_out.append(
                     (
                         sub.path,
-                        "Quality gate: missing baseline/parent eval reference (pass `--baseline-score` or `--re-evaluate`)",
+                        "Quality gate: missing baseline/parent eval reference (pass `--baseline-score` or run live merge eval)",
                     )
                 )
                 continue
@@ -138,7 +181,8 @@ def compute_adapter_weights(
 
     raw_weights: list[float] = []
     for sub, ref_base in zip(eligible, ref_baselines, strict=True):
-        sample_factor = math.sqrt(max(1, sub.metadata.sample_count))
+        effective_samples = min(max(1, sub.metadata.sample_count), max(1, max_sample_count_cap))
+        sample_factor = math.log1p(effective_samples)
         if sub.metadata.eval_score is not None and ref_base is not None and ref_base > 0:
             rel_gain = max(0.0, (sub.metadata.eval_score - ref_base) / ref_base)
             score_factor = sub.metadata.eval_score * (1.0 + 5.0 * rel_gain)
@@ -282,6 +326,7 @@ def merge_submissions(
     baseline_eval_score: float | None = None,
     quality_gate: bool = True,
     re_evaluate: bool = False,
+    trust_reported_scores: bool = False,
     compare_methods: list[MergeMethod] | None = None,
     eval_path: Path | None = None,
     allow_cpu: bool = False,
@@ -289,7 +334,7 @@ def merge_submissions(
     cache_dir: Path | None = None,
     http_transport: httpx.BaseTransport | None = None,
 ) -> MergeReport:
-    """Verify candidates (local or Release pointers), enforce quality gate, and merge via PEFT."""
+    """Verify candidates (local or Release pointers), enforce live quality gate by default, and merge via PEFT."""
     import torch
     from peft import PeftModel
     from transformers import AutoConfig, AutoModelForCausalLM
@@ -323,7 +368,9 @@ def merge_submissions(
             f"No candidate submissions passed structural/security verification (rejected: {len(report.rejected)})."
         )
 
-    need_live_eval = re_evaluate or bool(compare_methods)
+    # Live re-evaluation is mandatory by default whenever quality_gate=True so spoofed metadata scores
+    # cannot bypass gating; callers must explicitly set trust_reported_scores=True to opt out.
+    need_live_eval = re_evaluate or bool(compare_methods) or (quality_gate and not trust_reported_scores)
 
     if not need_live_eval:
         effective_baseline = (
@@ -335,6 +382,7 @@ def merge_submissions(
             verified,
             baseline_eval_score=effective_baseline,
             quality_gate=quality_gate,
+            max_sample_count_cap=config.evaluation.max_sample_count_cap,
         )
         report.rejected.extend(gated_out)
         if not eligible:
@@ -402,6 +450,8 @@ def merge_submissions(
     # Full live evaluation & optional multi-method comparison in a SINGLE base model load
     resolved_eval = resolve_eval_path(config, eval_path=eval_path)
     eval_records, eval_sha = load_eval_dataset(resolved_eval)
+    report.eval_file_used = str(resolved_eval)
+    report.eval_set_sha256 = eval_sha
     base_model, tokenizer = load_base_model_for_eval(config, allow_cpu=allow_cpu)
 
     peft_model = PeftModel.from_pretrained(
@@ -430,6 +480,7 @@ def merge_submissions(
 
     ref_score = live_base_score
     ref_domains = dict(base_metrics.domain_scores)
+    ref_sample_losses = {k: list(v) for k, v in base_metrics.domain_sample_losses.items()}
 
     if parent_dir is not None:
         peft_model.set_adapter("parent_ref")
@@ -445,6 +496,7 @@ def merge_submissions(
         if parent_metrics.eval_score >= ref_score:
             ref_score = parent_metrics.eval_score
             ref_domains = dict(parent_metrics.domain_scores)
+            ref_sample_losses = {k: list(v) for k, v in parent_metrics.domain_sample_losses.items()}
 
     # Evaluate each candidate freshly so spoofed metadata scores cannot bypass the quality gate
     refreshed: list[VerifiedSubmission] = []
@@ -483,6 +535,7 @@ def merge_submissions(
         refreshed,
         baseline_eval_score=ref_score,
         quality_gate=quality_gate,
+        max_sample_count_cap=config.evaluation.max_sample_count_cap,
     )
     report.rejected.extend(gated_out)
     if not eligible:
@@ -548,6 +601,9 @@ def merge_submissions(
                 m_metrics.domain_scores,
                 ref_domains,
                 max_regression_pct=config.round.max_domain_regression_pct,
+                candidate_sample_losses=m_metrics.domain_sample_losses,
+                reference_sample_losses=ref_sample_losses,
+                bootstrap_seed=config.training.seed,
             )
 
             report.method_comparisons.append(
@@ -603,6 +659,7 @@ def merge_submissions(
             "merge_origin": merge_origin,
             "base_model": config.base_model,
             "config_hash": expected_hash,
+            "eval_set_sha256": eval_sha,
             "base_eval_score": live_base_score,
             "parent_eval_score": report.parent_eval_score,
             "selected_best_method": best_method,
