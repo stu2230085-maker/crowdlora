@@ -1,0 +1,29 @@
+# Python / uv
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+build/
+dist/
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+
+# Runtime artifacts & local workspaces (never commit local training artifacts by accident)
+work/
+data/
+runs/
+checkpoints/
+merged_adapter/
+*.bin
+*.pt
+*.pth
+*.pkl
+*.pickle
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+.env

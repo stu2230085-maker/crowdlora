@@ -1,0 +1,121 @@
+# CrowdLoRA 共通設定ファイル
+# 注意: このファイルの内容から計算される config_hash が提出物の metadata.json に記録され、
+# メンテナ側と一致しないアダプターはマージ時に自動で拒否されます。
+
+# ベースモデルはここ1か所だけで指定（Apache-2.0 / HFアカウント不要 / T4 16GB 4bit QLoRA対応）
+base_model: "huihui-ai/Huihui-Qwen3-1.7B-abliterated-v2"
+
+# "same_as_base_model" にすることで、上の base_model を自動的に参照します
+tokenizer: "same_as_base_model"
+
+lora:
+  r: 16
+  lora_alpha: 32
+  lora_dropout: 0.05
+  bias: "none"
+  task_type: "CAUSAL_LM"
+  target_modules:
+    - "q_proj"
+    - "k_proj"
+    - "v_proj"
+    - "o_proj"
+    - "gate_proj"
+    - "up_proj"
+    - "down_proj"
+
+training:
+  quantization_4bit: true
+  bnb_4bit_quant_type: "nf4"
+  bnb_4bit_use_double_quant: true
+  max_seq_length: 1024
+  per_device_train_batch_size: 2
+  gradient_accumulation_steps: 4
+  learning_rate: 0.0002
+  num_train_epochs: 1
+  max_steps: -1
+  save_steps: 25
+  save_total_limit: 3
+  logging_steps: 5
+  warmup_ratio: 0.05
+  lr_scheduler_type: "cosine"
+  seed: 42
+
+cleaning:
+  min_text_chars: 60
+  max_text_chars: 16000
+  pii_mode: "redact"
+  allowed_licenses:
+    - "CC-BY-4.0"
+    - "CC-BY-SA-4.0"
+    - "ODC-BY-4.0"
+    - "Apache-2.0"
+    - "MIT"
+    - "BSD-3-Clause"
+    - "CC0-1.0"
+    - "PSF-2.0"
+
+# 許可された収集元リスト（C++ 40% / Python 40% / 日本語 20%）
+# すべて robots.txt 許可済み・ライセンス明確・アカウント不要でランダムシャード取得可能
+sources:
+  - name: "cpp_codeforces_cots"
+    kind: "hf_rows"
+    lang: "cpp"
+    dataset: "open-r1/codeforces-cots"
+    dataset_config: "solutions_decontaminated"
+    split: "train"
+    license: "ODC-BY-4.0"
+    source_url_template: "https://huggingface.co/datasets/open-r1/codeforces-cots"
+    weight: 0.40
+
+  - name: "python_opencodeinstruct"
+    kind: "hf_rows"
+    lang: "python"
+    dataset: "nvidia/OpenCodeInstruct"
+    dataset_config: "train"
+    split: "train"
+    license: "CC-BY-4.0"
+    source_url_template: "https://huggingface.co/datasets/nvidia/OpenCodeInstruct"
+    weight: 0.25
+
+  - name: "python_codeforces_cots"
+    kind: "hf_rows"
+    lang: "python"
+    dataset: "open-r1/codeforces-cots"
+    dataset_config: "solutions_py_decontaminated"
+    split: "train"
+    license: "ODC-BY-4.0"
+    source_url_template: "https://huggingface.co/datasets/open-r1/codeforces-cots"
+    weight: 0.15
+
+  - name: "ja_wikipedia"
+    kind: "hf_rows"
+    lang: "ja"
+    dataset: "wikimedia/wikipedia"
+    dataset_config: "20231101.ja"
+    split: "train"
+    license: "CC-BY-SA-4.0"
+    source_url_template: "https://ja.wikipedia.org/wiki/"
+    weight: 0.12
+
+  - name: "ja_instructions"
+    kind: "hf_rows"
+    lang: "ja"
+    dataset: "llm-jp/llm-jp-instructions"
+    dataset_config: "v1.0"
+    split: "train"
+    license: "CC-BY-4.0"
+    source_url_template: "https://huggingface.co/datasets/llm-jp/llm-jp-instructions"
+    weight: 0.08
+
+# 共通評価セット設定（全参加者・メンテナ共通のベンチマーク）
+evaluation:
+  eval_file: "benchmarks/eval_set.jsonl"
+  batch_size: 2
+  max_seq_length: 1024
+  eval_after_train: true
+
+# 共有リポジトリ設定（HFアカウント不要のため公開GitHubリポジトリに一本化）
+repository:
+  github_repo: "stu2230085-maker/crowdlora"
+  submissions_dir: "submissions"
+  hf_repo: null

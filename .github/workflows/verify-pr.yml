@@ -1,0 +1,66 @@
+name: Verify Submissions and Run Tests
+
+on:
+  pull_request:
+    branches: ["main"]
+  push:
+    branches: ["main"]
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Install Python 3.12 & lockfile dependencies (CPU)
+        run: uv sync --frozen --python 3.12 --extra cpu
+
+      - name: Lint (ruff)
+        run: uv run ruff check src tests
+
+      - name: Run full test suite (pytest)
+        run: uv run pytest -v
+
+      - name: Reject forbidden pickle/binary files anywhere in submissions/
+        run: |
+          if [ -d submissions ]; then
+            BAD=$(find submissions -type f \( -iname '*.bin' -o -iname '*.pt' -o -iname '*.pth' -o -iname '*.pkl' -o -iname '*.pickle' -o -iname '*.ckpt' -o -iname '*.py' -o -iname '*.sh' -o -iname '*.exe' \))
+            if [ -n "$BAD" ]; then
+              echo "Forbidden files detected in submissions/:"
+              echo "$BAD"
+              exit 1
+            fi
+          fi
+
+      - name: Verify every submission directory under submissions/
+        run: |
+          set -e
+          for category in adapters datasets; do
+            if [ -d "submissions/$category" ]; then
+              for d in submissions/$category/*; do
+                if [ -d "$d" ]; then
+                  echo "Verifying $d ..."
+                  uv run crowdlora verify "$d"
+                fi
+              done
+            fi
+          done
+          if [ -d submissions ]; then
+            for d in submissions/*; do
+              if [ -d "$d" ] && [ "$(basename "$d")" != "adapters" ] && [ "$(basename "$d")" != "datasets" ]; then
+                echo "Verifying $d ..."
+                uv run crowdlora verify "$d"
+              fi
+            done
+          fi

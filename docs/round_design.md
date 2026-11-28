@@ -1,0 +1,124 @@
+# CrowdLoRA ラウンド制（反復マージ運用）設計メモ
+
+本ドキュメントは、**費用ゼロ・サーバー無し・Hugging Face / Cloudflare アカウント無し・メンテナ側省RAM/省ディスク**という制約を維持したまま、Round $t$ のマージ済みアダプター $M_t$ を次の Round $t+1$ の出発点として継続的にモデルを改善していく「ラウンド制」の設計方針をまとめたものです。
+
+---
+
+## 1. 全体ライフサイクル（GitHub 完結フロー）
+
+ラウンドの切り替えは **GitHub Releases（無料・1ファイル最大2GB・匿名ダウンロード可）** と **`config.yaml` の更新** だけで完結させます。
+
+```mermaid
+flowchart TD
+    R1["Round t 開始: config.yaml に round.id と親アダプターURL/SHA-256を設定"]
+    P["参加者 PC / Colab: 1コマンドで crowdlora run 実行"]
+    CI["GitHub Actions CI: safetensors限定・config_hash一致・PII検査を自動検証"]
+    MG["メンテナ: crowdlora merge --compare で再評価＆品質ゲート"]
+    GATE{"M_t の評価スコアが\n親 M_(t-1) を上回り\n各ドメイン劣化なし?"}
+    REL["GitHub Releases へ M_t (safetensors 約35MB) と比較レポートを公開"]
+    BUMP["config.yaml を Round t+1 用に更新 -> config_hash が自動更新"]
+    NEXT["Round t+1 開始（旧ラウンド提出物は config_hash 不一致で自動除外）"]
+    KEEP["Round t 延長（追加提出を待機 or ハイパラ見直し）"]
+
+    R1 --> P --> CI --> MG --> GATE
+    GATE -- "Yes (合格)" --> REL --> BUMP --> NEXT
+    GATE -- "No (未改善)" --> KEEP
+```
+
+---
+
+## 2. 親アダプター $M_t$ の継承方式の比較と推奨案
+
+4bit NF4 QLoRA で Round $t+1$ の学習を行う場合、以下の2方式があります。
+
+| 観点 | 方式A: Warm-Start LoRA（推奨・通常ラウンド） | 方式B: クライアント側ベース統合＋新規LoRA（節目ラウンド） |
+| --- | --- | --- |
+| 仕組み | 4bit ベースモデル $Q(W_0)$ に親アダプター $M_t$ の重みをロードし `is_trainable=True` で継続学習 | 参加者側 CPU RAM で $W_t = W_0 + s \cdot B_t A_t$ を統合後、4bit 再量子化して新規 LoRA を学習 |
+| 参加者の追加DL | **約 35 MB**（GitHub Releases から `adapter_model.safetensors` のみ） | 約 35 MB（ただし統合時に FP16/BF16 ベース約 3.5 GB の一時展開が必要） |
+| 必要メモリ (T4 16GB / Win 8GB) | **Round 1 と完全同一**（Colab T4・8GB GPU で余裕動作） | CPU RAM 8〜12 GB ＋ ディスク空き 5 GB 以上が必要 |
+| 4bit 再量子化誤差の蓄積 | **ゼロ**（ベースモデル重みは不変） | ラウンドごとに NF4 再量子化誤差がわずかに蓄積 |
+| 表現力の上限 | LoRA ランク $r=16$ の部分空間内 | 実効ランクが $r \times (\text{統合回数})$ に拡大 |
+
+### 推奨するハイブリッド運用
+1. **通常ラウンド（Round 1〜5 など）は方式A（Warm-Start LoRA）を採用**し、Colab 無料枠や一般 PC での動作安定性とゼロ誤差を優先します。
+2. 共通評価セット（`benchmarks/eval_set.jsonl`）での改善幅が飽和してきた節目（例: 5ラウンドごと）のみ、希望者またはメンテナ環境で **方式B のクライアント側統合** を検討します（その場合もベースモデル本体は再配布せず、参加者側で `base_model + M_t` をローカル統合する方式を維持します）。
+
+---
+
+## 3. ラウンド制におけるマージの数理設計（差分 TIES / DARE マージ）
+
+方式A（Warm-Start LoRA）で最も重要な落とし穴は、**マージ時の原点（ゼロ点）の扱い**です。
+
+- Round 1 では全参加者の出発点が $M_0 = 0$ だったため、提出アダプター $\theta_i$ をそのまま `ties` / `dare_ties` に渡せました。
+- しかし Round $t \ge 2$ では、全参加者が親アダプター $M_{t-1}$ から出発して学習するため、$\theta_i$ には親の知識 $M_{t-1}$ が大きく含まれています。そのまま `ties` / `dare_ties` で下位パラメータを剪定（prune）すると、**親アダプター $M_{t-1}$ が既に獲得した知識まで削ってしまう**リスクがあります。
+
+### 解決策：親アダプターからの差分（Delta）に対してマージを行う
+
+各参加者 $i$ の有効な更新量（LoRA テンソル空間における差分）を
+
+$$\Delta_i = \theta_i - M_{t-1}$$
+
+として抽出し、差分群 $\{\Delta_i\}$ と重み $\{w_i\}$（サンプル数と評価改善幅から算出）に対して `linear` / `ties` / `dare_ties` を適用した上で、親アダプターに加算します：
+
+$$M_t = M_{t-1} + \operatorname{Merge}\bigl(\{\Delta_i\},\, \{w_i\}\bigr)$$
+
+### LoRA スケーリング（`lora_alpha`）の整合
+
+PEFT の `add_weighted_adapter` は出力アダプターの `lora_alpha` を `r`（スケーリング係数 $1.0$）に正規化します。Round $t+1$ で `config.yaml` の `lora_alpha`（例: `32`, スケーリング係数 $\alpha / r = 2.0$）と一貫性を保つため、親アダプターの `lora_B` をロード時に比率 $(r / \alpha)$ でスケーリング変換してから継続学習に入ることで、学習初期の出力分布を $M_{t-1}$ と数学的に完全一致させた状態でスタートできます。
+
+---
+
+## 4. `config.yaml` と `metadata.json` の拡張設計
+
+既存スキーマとの後方互換を保ちつつ、`config.yaml` に以下の `round` セクションを追加します。
+
+```yaml
+round:
+  id: 2
+  # Round 1 の GitHub Releases アセットURL（HF/Cloudflareアカウント不要・匿名DL可）
+  parent_adapter_url: "https://github.com/stu2230085-maker/crowdlora/releases/download/round-001/adapter_round_001.zip"
+  # サプライチェーン改ざん防止のための必須 SHA-256 ダイジェスト
+  parent_adapter_sha256: "sha256:..."
+  # Round 1 完了時点の共通ベンチマーク評価スコア（Round 2 品質ゲートの基準値）
+  parent_eval_score: 24.8500
+  # Round 2 以降は親からの差分マージを既定にする
+  merge_origin: "parent_delta"
+```
+
+### この設計で自動的に得られる安全性
+
+1. **旧ラウンド提出物の自動ブロック**: `round` セクションも `AppConfig.compute_hash()` の計算対象に含めるため、ラウンドが1つ進むと `config_hash` が必ず変わります。古い設定のまま提出された Round $t-1$ のアダプターは、CI と `crowdlora merge` で自動拒否されます。
+2. **親アダプターの改ざん防止**: 参加者クライアントは `parent_adapter_url` から ZIP を取得した直後に `parent_adapter_sha256` を照合し、さらに展開後のファイルに対して既存の `verify_submission_dir()`（`safetensors` 限定・偽装 pickle 拒否・`NaN`/`Inf` 検査）を通してからロードします。
+
+---
+
+## 5. 品質ゲート・破滅的忘却対策・データ重複回避
+
+### 5.1 2段階の品質ゲート
+- **提出単位のゲート（`crowdlora merge --re-evaluate`）**:
+  - ベースモデル $W_0$ だけでなく **親アダプター $M_{t-1}$ のスコアを上回ること**（$\text{eval\_score}(\theta_i) > \text{eval\_score}(M_{t-1})$）を合格条件にします。
+- **ラウンド公開ゲート（メンテナリリース判定）**:
+  - マージ結果 $M_t$ の全体スコアが $M_{t-1}$ を上回ること。
+  - **ドメイン別劣化ガード**: `cpp`・`python`・`ja` の3ドメインのいずれか1つでも、前ラウンド比で **相対 1.0% 以上悪化** している場合は公開を見送り、`density` 調整または手法変更（`linear` / `ties` / `dare_ties`）を再比較します。
+
+### 5.2 ラウンドごとのハイパラ調整と破滅的忘却の防止
+- 複数ラウンドで同じ高学習率（`2e-4`）を続けると直近バッチへ過学習しやすくなるため、ラウンド進行に合わせて `training.learning_rate` を緩やかに減衰させます（目安: Round 1 = `2.0e-4` → Round 2 = `1.5e-4` → Round 3 = `1.0e-4` → Round 4+ = `7.0e-5`）。
+- 収集データの C++ (40%) / Python (40%) / 日本語 (20%) 比率を維持し、前ラウンドまでの提出者が集めた公開データ（GPUなしPCからの `submissions/datasets/*`）を少数ミックス（リプレイバッファ）することで忘却をさらに抑制できます。
+
+### 5.3 収集データの重複回避とリポジトリ肥大化防止
+- **重複回避**: ラウンド終了時にメンテナが `rounds/round_001/manifest.json` へ採用済み提出物の `collection_seed` 一覧を記録し、次ラウンドの `collect` 時に既出シードを避ける（または `round_id` をシード空間のソルトに混ぜる）ようにします。
+- **Git リポジトリの容量管理**:
+  - `submissions/adapters/` に 35MB のアダプターが何十件も永続残留すると `git clone` が重くなります。
+  - 運用ルールとして、提出 PR は **ドラフト／候補 PR として受け取り、メンテナが PR ブランチから手元へフェッチして検証・マージを実行 → 最終マージ済みアダプター $M_t$ のみを GitHub Releases に公開し、提出 PR は「Merged in round-001」コメント付きでクローズ** する運用を推奨します。
+  - これにより、`main` ブランチの Git 履歴には巨大バイナリが一切蓄積されず、参加者の `scripts/run.sh` / `scripts/run.ps1` の初回取得も常に数秒で完了し続けます。
+
+---
+
+## 6. 次期実装ステップ（Phase 4 以降の実装タスク一覧）
+
+ラウンド制を実コードへ組み込む際は、以下の4点だけを追加すれば既存パイプラインへそのまま接続できます：
+
+1. `src/crowdlora/config.py`: オプションの `RoundSettings`（`id`, `parent_adapter_url`, `parent_adapter_sha256`, `parent_eval_score`, `merge_origin`）を追加。
+2. `src/crowdlora/train.py`: `config.round` が指定されている場合、親アダプターをキャッシュ取得＋SHA-256＆`verify_submission_dir` 検証し、スケーリング整合を取った上で `PeftModel.from_pretrained(..., is_trainable=True)` で学習開始。
+3. `src/crowdlora/merge.py`: `merge_origin == "parent_delta"` 時に親テンソル減算 → `add_weighted_adapter` → 親テンソル加算を行う差分マージ経路と、ドメイン別劣化ガードを追加。
+4. `crowdlora round-release`（メンテナ補助コマンド）: `rounds/round_NNN/manifest.json` の生成と、`gh release create` 用のリリース手順サマリー出力。
