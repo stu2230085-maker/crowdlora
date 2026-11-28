@@ -15,19 +15,19 @@
 Python・Git・`uv` が未導入でも、以下のコマンド1個で環境構築から同意確認・収集・洗浄・学習・評価・PR提出まで自動で進みます。
 **初回は必ず大容量ダウンロード（CUDA PyTorch 約 3〜4 GB 等）の前に同意確認が表示されます**（同意しなければ即終了し、大容量ダウンロードも外部送信も一切行われません）。
 
-> **セキュリティ上の注意**: ランチャースクリプトは改ざんリスクを抑えるため、既定で **固定リリースタグ（例: `v0.1.0`）** を取得し、任意の `gh` CLI ダウンロード時も公式 `checksums.txt` で SHA-256 照合を行います（開発版を試す場合のみ環境変数 `CROWDLORA_REF=main` を明示指定してください）。
+> **セキュリティ上の注意**: ランチャースクリプトは改ざんリスクを抑えるため、既定で **固定リリースタグ（例: `v0.1.1`）** を取得し、任意の `gh` CLI ダウンロード時も公式 `checksums.txt` で SHA-256 照合を行います（開発版を試す場合のみ環境変数 `CROWDLORA_REF=main` を明示指定してください）。
 
 ### 1. Google Colab 無料枠（T4 16GB）
 上の **「Open in Colab」** ボタンをクリックし、ノートブック内の **コードセル1個を実行** するだけです（Google Drive マウント有効時は、Colab が途中切断されても再実行でチェックポイントから自動再開します）。
 
 ### 2. Windows（PowerShell に1行コピペして Enter）
 ```powershell
-irm https://raw.githubusercontent.com/stu2230085-maker/crowdlora/v0.1.0/scripts/run.ps1 | iex
+irm https://raw.githubusercontent.com/stu2230085-maker/crowdlora/v0.1.1/scripts/run.ps1 | iex
 ```
 
 ### 3. Linux / WSL / macOS（ターミナルに1行コピペして Enter）
 ```bash
-curl -LsSf https://raw.githubusercontent.com/stu2230085-maker/crowdlora/v0.1.0/scripts/run.sh | sh
+curl -LsSf https://raw.githubusercontent.com/stu2230085-maker/crowdlora/v0.1.1/scripts/run.sh | sh
 ```
 
 > **GPU がない PC の場合（リプレイバッファ貢献モード）**: `nvidia-smi` で自動判定し、巨大な PyTorch をダウンロードせず軽量環境のまま **公開教材の収集・洗浄・データのみ PR 提出** を行います。提出された公開データはメンテナが `crowdlora build-replay` で参加者横断の重複排除を行い、ラウンド間の破滅的忘却を防ぐリプレイバッファとして活用します。LoRA 学習自体に貢献したい場合は、上の **Google Colab 無料枠（T4 16GB）** の利用をおすすめします。
