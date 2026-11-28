@@ -3,16 +3,16 @@ revision = 5
 requires-python = ">=3.11"
 resolution-markers = [
     "python_full_version >= '3.14' and ((sys_platform == 'linux' and extra != 'extra-9-crowdlora-cpu' and extra == 'extra-9-crowdlora-cuda') or (sys_platform == 'win32' and extra != 'extra-9-crowdlora-cpu' and extra == 'extra-9-crowdlora-cuda'))",
-    "python_full_version >= '3.12' and python_full_version < '3.14' and ((sys_platform == 'linux' and extra != 'extra-9-crowdlora-cpu' and extra == 'extra-9-crowdlora-cuda') or (sys_platform == 'win32' and extra != 'extra-9-crowdlora-cpu' and extra == 'extra-9-crowdlora-cuda'))",
-    "python_full_version < '3.12' and ((sys_platform == 'linux' and extra != 'extra-9-crowdlora-cpu' and extra == 'extra-9-crowdlora-cuda') or (sys_platform == 'win32' and extra != 'extra-9-crowdlora-cpu' and extra == 'extra-9-crowdlora-cuda'))",
     "python_full_version >= '3.14' and sys_platform != 'linux' and sys_platform != 'win32' and extra != 'extra-9-crowdlora-cpu' and extra == 'extra-9-crowdlora-cuda'",
-    "python_full_version >= '3.12' and python_full_version < '3.14' and sys_platform != 'linux' and sys_platform != 'win32' and extra != 'extra-9-crowdlora-cpu' and extra == 'extra-9-crowdlora-cuda'",
-    "python_full_version < '3.12' and sys_platform != 'linux' and sys_platform != 'win32' and extra != 'extra-9-crowdlora-cpu' and extra == 'extra-9-crowdlora-cuda'",
     "python_full_version >= '3.14' and ((sys_platform == 'linux' and extra == 'extra-9-crowdlora-cpu' and extra != 'extra-9-crowdlora-cuda') or (sys_platform == 'win32' and extra == 'extra-9-crowdlora-cpu' and extra != 'extra-9-crowdlora-cuda'))",
-    "python_full_version >= '3.12' and python_full_version < '3.14' and ((sys_platform == 'linux' and extra == 'extra-9-crowdlora-cpu' and extra != 'extra-9-crowdlora-cuda') or (sys_platform == 'win32' and extra == 'extra-9-crowdlora-cpu' and extra != 'extra-9-crowdlora-cuda'))",
-    "python_full_version < '3.12' and ((sys_platform == 'linux' and extra == 'extra-9-crowdlora-cpu' and extra != 'extra-9-crowdlora-cuda') or (sys_platform == 'win32' and extra == 'extra-9-crowdlora-cpu' and extra != 'extra-9-crowdlora-cuda'))",
     "python_full_version >= '3.14' and sys_platform != 'linux' and sys_platform != 'win32' and extra == 'extra-9-crowdlora-cpu' and extra != 'extra-9-crowdlora-cuda'",
+    "python_full_version >= '3.12' and python_full_version < '3.14' and ((sys_platform == 'linux' and extra != 'extra-9-crowdlora-cpu' and extra == 'extra-9-crowdlora-cuda') or (sys_platform == 'win32' and extra != 'extra-9-crowdlora-cpu' and extra == 'extra-9-crowdlora-cuda'))",
+    "python_full_version >= '3.12' and python_full_version < '3.14' and sys_platform != 'linux' and sys_platform != 'win32' and extra != 'extra-9-crowdlora-cpu' and extra == 'extra-9-crowdlora-cuda'",
+    "python_full_version >= '3.12' and python_full_version < '3.14' and ((sys_platform == 'linux' and extra == 'extra-9-crowdlora-cpu' and extra != 'extra-9-crowdlora-cuda') or (sys_platform == 'win32' and extra == 'extra-9-crowdlora-cpu' and extra != 'extra-9-crowdlora-cuda'))",
     "python_full_version >= '3.12' and python_full_version < '3.14' and sys_platform != 'linux' and sys_platform != 'win32' and extra == 'extra-9-crowdlora-cpu' and extra != 'extra-9-crowdlora-cuda'",
+    "python_full_version < '3.12' and ((sys_platform == 'linux' and extra != 'extra-9-crowdlora-cpu' and extra == 'extra-9-crowdlora-cuda') or (sys_platform == 'win32' and extra != 'extra-9-crowdlora-cpu' and extra == 'extra-9-crowdlora-cuda'))",
+    "python_full_version < '3.12' and sys_platform != 'linux' and sys_platform != 'win32' and extra != 'extra-9-crowdlora-cpu' and extra == 'extra-9-crowdlora-cuda'",
+    "python_full_version < '3.12' and ((sys_platform == 'linux' and extra == 'extra-9-crowdlora-cpu' and extra != 'extra-9-crowdlora-cuda') or (sys_platform == 'win32' and extra == 'extra-9-crowdlora-cpu' and extra != 'extra-9-crowdlora-cuda'))",
     "python_full_version < '3.12' and sys_platform != 'linux' and sys_platform != 'win32' and extra == 'extra-9-crowdlora-cpu' and extra != 'extra-9-crowdlora-cuda'",
     "extra != 'extra-9-crowdlora-cpu' and extra != 'extra-9-crowdlora-cuda'",
 ]
@@ -66,7 +66,7 @@ version = "4.16.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "idna" },
-    { name = "typing-extensions", marker = "python_full_version < '3.15' or (extra == 'extra-9-crowdlora-cpu' and extra == 'extra-9-crowdlora-cuda')" },
+    { name = "typing-extensions", marker = "python_full_version < '3.15'" },
 ]
 sdist = { url = "https://files.pythonhosted.org/packages/a1/98/7e457a3b014976887a050561955c0b76e1e7e2d6e27b78ecef2ef80518f2/anyio-4.16.0.tar.gz", hash = "sha256:59bb03251907983d1603d27c3087ddb1e93299ea2163adcdba37899a4fb12ffb", size = 310971, upload-time = "2026-11-01T11:20:07.282Z" }
 wheels = [
@@ -166,8 +166,8 @@ requires-dist = [
     { name = "datasets", marker = "extra == 'cpu'", specifier = ">=3.2.0" },
     { name = "datasets", marker = "extra == 'cuda'", specifier = ">=3.2.0" },
     { name = "httpx", specifier = ">=0.28.0" },
-    { name = "peft", marker = "extra == 'cpu'", specifier = ">=0.15.0" },
-    { name = "peft", marker = "extra == 'cuda'", specifier = ">=0.15.0" },
+    { name = "peft", marker = "extra == 'cpu'", specifier = ">=0.18.0" },
+    { name = "peft", marker = "extra == 'cuda'", specifier = ">=0.18.0" },
     { name = "pydantic", specifier = ">=2.10.0" },
     { name = "pyyaml", specifier = ">=6.0.2" },
     { name = "rich", specifier = ">=13.9.0" },
@@ -176,10 +176,10 @@ requires-dist = [
     { name = "torch", marker = "(sys_platform == 'linux' or sys_platform == 'win32') and extra == 'cuda'", specifier = ">=2.5.0", index = "https://download.pytorch.org/whl/cu126", conflict = { package = "crowdlora", extra = "cuda" } },
     { name = "torch", marker = "sys_platform != 'linux' and sys_platform != 'win32' and extra == 'cpu'", specifier = ">=2.5.0" },
     { name = "torch", marker = "sys_platform != 'linux' and sys_platform != 'win32' and extra == 'cuda'", specifier = ">=2.5.0" },
-    { name = "transformers", marker = "extra == 'cpu'", specifier = ">=4.51.0" },
-    { name = "transformers", marker = "extra == 'cuda'", specifier = ">=4.51.0" },
-    { name = "trl", marker = "extra == 'cpu'", specifier = ">=0.16.0" },
-    { name = "trl", marker = "extra == 'cuda'", specifier = ">=0.16.0" },
+    { name = "transformers", marker = "extra == 'cpu'", specifier = ">=5.0.0" },
+    { name = "transformers", marker = "extra == 'cuda'", specifier = ">=5.0.0" },
+    { name = "trl", marker = "extra == 'cpu'", specifier = ">=1.0.0" },
+    { name = "trl", marker = "extra == 'cuda'", specifier = ">=1.0.0" },
     { name = "typer", specifier = ">=0.15.0" },
 ]
 provides-extras = ["cpu", "cuda"]
@@ -667,8 +667,8 @@ version = "3.7"
 source = { registry = "https://pypi.org/simple" }
 resolution-markers = [
     "python_full_version >= '3.14' and (sys_platform == 'linux' or sys_platform == 'win32')",
-    "python_full_version >= '3.12' and python_full_version < '3.14' and (sys_platform == 'linux' or sys_platform == 'win32')",
     "python_full_version >= '3.14' and sys_platform != 'linux' and sys_platform != 'win32'",
+    "python_full_version >= '3.12' and python_full_version < '3.14' and (sys_platform == 'linux' or sys_platform == 'win32')",
     "python_full_version >= '3.12' and python_full_version < '3.14' and sys_platform != 'linux' and sys_platform != 'win32'",
 ]
 sdist = { url = "https://files.pythonhosted.org/packages/dc/76/3af777226b63a5e64a6b36b1ec5855c14e2b94a37096d4760e595fc43511/networkx-3.7.tar.gz", hash = "sha256:fd77a511bd90f39f3d016351345b52cf5319b813bdca01de3f755d3cca62e96a", size = 1866482, upload-time = "2026-09-21T16:45:16.974Z" }
@@ -765,8 +765,8 @@ version = "2.5.5"
 source = { registry = "https://pypi.org/simple" }
 resolution-markers = [
     "python_full_version >= '3.14' and (sys_platform == 'linux' or sys_platform == 'win32')",
-    "python_full_version >= '3.12' and python_full_version < '3.14' and (sys_platform == 'linux' or sys_platform == 'win32')",
     "python_full_version >= '3.14' and sys_platform != 'linux' and sys_platform != 'win32'",
+    "python_full_version >= '3.12' and python_full_version < '3.14' and (sys_platform == 'linux' or sys_platform == 'win32')",
     "python_full_version >= '3.12' and python_full_version < '3.14' and sys_platform != 'linux' and sys_platform != 'win32'",
 ]
 sdist = { url = "https://files.pythonhosted.org/packages/4e/3a/8770c288c47f0b5c2a786d3c20e79f66fd245f2d42cd232d7cd5e00e83e5/numpy-2.5.5.tar.gz", hash = "sha256:5cddc243c75114ba845f01b1f87aca1572dbf7b6c2d88636ed3e1d2bccd7f1bf", size = 20873892, upload-time = "2026-11-15T21:32:28.607Z" }
@@ -1376,7 +1376,7 @@ name = "pytest"
 version = "9.2.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
-    { name = "colorama", marker = "sys_platform == 'win32' or (extra == 'extra-9-crowdlora-cpu' and extra == 'extra-9-crowdlora-cuda')" },
+    { name = "colorama", marker = "sys_platform == 'win32'" },
     { name = "iniconfig" },
     { name = "packaging" },
     { name = "pluggy" },
@@ -1962,7 +1962,7 @@ version = "0.29.3"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "annotated-doc" },
-    { name = "colorama", marker = "sys_platform == 'win32' or (extra == 'extra-9-crowdlora-cpu' and extra == 'extra-9-crowdlora-cuda')" },
+    { name = "colorama", marker = "sys_platform == 'win32'" },
     { name = "pydantic" },
     { name = "rich" },
     { name = "shellingham" },
