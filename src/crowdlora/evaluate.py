@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from crowdlora.config import AppConfig
+from crowdlora.hardware import supports_native_bf16
 from crowdlora.schema import DatasetRecord, SubmissionMetadata
 from crowdlora.verify import verify_submission_dir
 
@@ -270,11 +271,7 @@ def load_base_model_for_eval(
     if tokenizer.pad_token is None:
         tokenizer.pad_token = tokenizer.eos_token
 
-    native_bf16 = (
-        has_cuda
-        and torch.cuda.get_device_capability(0)[0] >= 8
-        and bool(torch.cuda.is_bf16_supported())
-    )
+    native_bf16 = supports_native_bf16()
     model_kwargs: dict[str, object] = {}
     if has_cuda and config.training.quantization_4bit:
         from transformers import BitsAndBytesConfig

@@ -125,3 +125,23 @@ def detect_hardware(min_vram_mb: int = MIN_QLORA_VRAM_MB) -> HardwareInfo:
         recommended_mode="train",
         reason=f"CUDA GPU ({gpu_name}, VRAM {vram_mb} MB) が利用可能です。4bit QLoRA 学習モードで実行します。",
     )
+
+
+def supports_native_bf16() -> bool:
+    """Return True only when all visible CUDA GPUs support native hardware BF16 (SM >= 8.0)."""
+    try:
+        import torch
+    except ImportError:
+        return False
+
+    if not torch.cuda.is_available():
+        return False
+    device_count = torch.cuda.device_count()
+    if device_count <= 0:
+        return False
+    if not all(torch.cuda.get_device_capability(idx)[0] >= 8 for idx in range(device_count)):
+        return False
+    try:
+        return bool(torch.cuda.is_bf16_supported(including_emulation=False))
+    except TypeError:
+        return bool(torch.cuda.is_bf16_supported())

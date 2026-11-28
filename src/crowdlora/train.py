@@ -9,6 +9,7 @@ from pathlib import Path
 
 from crowdlora import __version__
 from crowdlora.config import AppConfig
+from crowdlora.hardware import supports_native_bf16
 from crowdlora.schema import (
     DatasetRecord,
     DataSourceSummary,
@@ -16,15 +17,7 @@ from crowdlora.schema import (
     utc_now_iso,
 )
 
-
-def _supports_native_bf16() -> bool:
-    """Return True only on CUDA GPUs with native BF16 hardware (compute capability >= 8.0)."""
-    import torch
-
-    if not torch.cuda.is_available():
-        return False
-    major, _ = torch.cuda.get_device_capability(0)
-    return major >= 8 and bool(torch.cuda.is_bf16_supported())
+_supports_native_bf16 = supports_native_bf16
 
 
 def collect_library_versions() -> dict[str, str]:
