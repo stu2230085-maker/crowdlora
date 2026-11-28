@@ -26,9 +26,14 @@
 5. エディタ上部の関数一覧から **`setupFolder`** を選んで **「実行」** し、権限承認を完了します。
 6. 右上の **「デプロイ」→「新しいデプロイ」→ 種類「ウェブアプリ」** を選びます：
    - **次のユーザーとして実行**: `自分`
-   - **アクセスできるユーザー**: `全員`
+   - **アクセスできるユーザー**: **`全員`**（※「Google アカウントを持つ全員」や「自分のみ」にすると匿名提出時に Google ログイン画面へリダイレクトされて失敗します）
    - デプロイ後に表示される **ウェブアプリ URL**（`https://script.google.com/macros/s/.../exec`）をコピーします。
-7. リポジトリの `config.yaml` の `repository.anonymous_submit_url` に貼り付けてコミット＆新しいリリースタグを切れば完了です！
+7. 下の **`curl` 疎通チェック** でログイン不要の応答を確認したうえで、リポジトリの `config.yaml` の `repository.anonymous_submit_url` に貼り付けてコミット＆新しいリリースタグを切れば完了です！
+
+> [!WARNING]
+> **大学・組織の Google Workspace アカウント（`@*.ed.jp` / `@*.ac.jp` など）をご利用の場合**  
+> 管理ポリシーにより、ウェブアプリの「アクセスできるユーザー: `全員`」が無効化されている、または設定しても外部アクセス時に `accounts.google.com/ServiceLogin` へリダイレクトされることがあります。  
+> 下の `curl` チェックで `302` リダイレクトや HTML エラーが返る場合は、**個人の `@gmail.com` アカウントで GAS をデプロイ**し、そのデプロイ URL を `anonymous_submit_url` に設定してください（保存先の 5TB Google Drive フォルダを `@gmail.com` 側に共有して `DRIVE_FOLDER_ID` に指定するか、収集用フォルダから同期する構成が利用できます）。
 
 ```yaml
 repository:
@@ -41,6 +46,15 @@ repository:
 ---
 
 ## 疎通確認・メンテナ回収コマンド
+
+### 0. 匿名公開疎通チェック（`curl`）
+Google ログインなしで JSON 応答が返るか先に確認します（`HTTP/2 200` かつ `{"ok":true,...}` が返れば正常です）。
+
+```bash
+curl -i -sS "<WEB_APP_URL>"
+```
+
+- `Location: https://accounts.google.com/...` への `302` リダイレクトや `Page Not Found` などの HTML が返る場合は、「アクセスできるユーザー」が `全員` になっていないか、組織アカウントの制限により匿名公開がブロックされています。
 
 ### 1. 動作確認（`config.yaml` を書き換える前に環境変数でテスト）
 ```bash
