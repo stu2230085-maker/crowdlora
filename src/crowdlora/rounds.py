@@ -74,6 +74,14 @@ class ReplayBuildReport:
     counts_by_lang: dict[str, int] = field(default_factory=dict)
 
 
+@dataclass
+class UnpackReport:
+    output_dir: Path
+    accepted_adapters: list[Path] = field(default_factory=list)
+    accepted_datasets: list[Path] = field(default_factory=list)
+    rejected: list[tuple[Path, str]] = field(default_factory=list)
+
+
 def _scrub_token(text: str, token: str | None) -> str:
     if not token:
         return text
@@ -602,6 +610,82 @@ def build_replay_dataset(
             report.counts_by_lang[rec.lang] = report.counts_by_lang.get(rec.lang, 0) + 1
 
     report.unique_records = len(kept_records)
+    return report
+
+
+def unpack_submission_zips(
+    config: AppConfig,
+    inbox_path: Path,
+    output_dir: Path,
+) -> UnpackReport:
+    """Safely extract & strictly verify anonymous/local submission .zip files into adapters/ and datasets/."""
+    if not inbox_path.exists():
+        raise FileNotFoundError(f"Submission inbox not found: {inbox_path}")
+
+    zip_files = (
+        [inbox_path]
+        if inbox_path.is_file()
+        else sorted(p for p in inbox_path.rglob("*.zip") if p.is_file() and not p.name.startswith("."))
+    )
+    if not zip_files:
+        raise ValueError(f"No .zip submission archives found under {inbox_path}")
+
+    expected_hash = config.compute_hash()
+    report = UnpackReport(output_dir=output_dir)
+    used_names: set[tuple[str, str]] = set()
+
+    for zp in zip_files:
+        raw_stem = re.sub(r"[^A-Za-z0-9_.-]+", "_", zp.stem).strip("._") or "submission"
+        with tempfile.TemporaryDirectory(prefix="crowdlora_unpack_") as tmp_str:
+            stage = Path(tmp_str)
+            try:
+                safe_extract_zip(
+                    zp,
+                    stage,
+                    max_total_bytes=MAX_ADAPTER_BYTES + 2 * 1024 * 1024,
+                )
+            except (zipfile.BadZipFile, ValueError, OSError) as exc:
+                report.rejected.append((zp, f"Archive extraction rejected: {exc}"))
+                continue
+
+            is_dataset = (stage / "dataset.jsonl").is_file() or (stage / "data_metadata.json").is_file()
+            category = "datasets" if is_dataset else "adapters"
+
+            try:
+                if is_dataset:
+                    verify_dataset_submission_dir(
+                        stage,
+                        config=config,
+                        expected_config_hash=expected_hash,
+                    )
+                else:
+                    verify_submission_dir(
+                        stage,
+                        config=config,
+                        expected_config_hash=expected_hash,
+                    )
+            except SubmissionVerificationError as exc:
+                report.rejected.append((zp, str(exc)))
+                continue
+
+            cand_name = raw_stem
+            suffix_idx = 2
+            while (category, cand_name) in used_names:
+                cand_name = f"{raw_stem}_{suffix_idx}"
+                suffix_idx += 1
+            used_names.add((category, cand_name))
+
+            dest = output_dir / category / cand_name
+            if dest.exists():
+                shutil.rmtree(dest)
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copytree(stage, dest)
+
+            if is_dataset:
+                report.accepted_datasets.append(dest)
+            else:
+                report.accepted_adapters.append(dest)
+
     return report
 
 

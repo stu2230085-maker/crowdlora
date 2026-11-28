@@ -132,7 +132,7 @@ round:
 以下の機能はすべて本リポジトリに実装・テスト済みです：
 
 1. `src/crowdlora/config.py`: `RoundSettings` および `EvaluationSettings`（`max_sample_count_cap`, `private_eval_env_var`）
-2. `src/crowdlora/submit.py` & `src/crowdlora/remote.py`: 参加者フォーク GitHub Release へのバイナリアセットアップロード ＋ 軽量ポインタ PR（`manifest.json`、Git バイナリ肥大化 0 バイト）および SSRF / SHA-256 / Zip Slip 検証付きダウンローダ
+2. `src/crowdlora/submit.py` & `src/crowdlora/remote.py`: 参加者フォーク GitHub Release ＋ 軽量ポインタ PR、およびアカウント不要の匿名 Google Drive Resumable Upload 提出（`docs/gas_receiver/`）、SSRF / SHA-256 / Zip Slip 検証付きダウンローダ
 3. `src/crowdlora/train.py` & `src/crowdlora/rounds.py`: 親アダプターの SHA-256 検証・`lora_alpha` スケーリング整合・Warm-Start 引き継ぎ学習
 4. `src/crowdlora/evaluate.py` & `src/crowdlora/merge.py`: 非公開ホールドアウト評価対応、既定実測再評価品質ゲート、上限付き対数重み、ペアード・ブートストラップ付きドメイン劣化ガード、`parent_delta` 積空間差分マージ
-5. `crowdlora fetch-submissions` / `build-replay` / `attribution` / `release --bump-config`: Open PR ポインタ回収、リプレイバッファ生成、`ATTRIBUTION.md` 同梱 GitHub Releases 公開、`rounds/round_NNN/manifest.json` 出力、`config.yaml` 自動更新
+5. `crowdlora fetch-submissions` / `unpack-submissions` / `build-replay` / `attribution` / `release --bump-config`: Open PR ポインタ回収、匿名 Drive ZIP の安全展開検証、リプレイバッファ生成、`ATTRIBUTION.md` 同梱 GitHub Releases 公開、`rounds/round_NNN/manifest.json` 出力、`config.yaml` 自動更新

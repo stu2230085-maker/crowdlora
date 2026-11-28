@@ -33,10 +33,11 @@ from crowdlora.rounds import (
     fetch_open_submission_prs,
     generate_attribution_markdown,
     publish_round_release,
+    unpack_submission_zips,
 )
 from crowdlora.runner import run_participant_pipeline
 from crowdlora.schema import SubmissionMetadata
-from crowdlora.submit import resolve_github_token, submit_artifact
+from crowdlora.submit import SubmissionTransport, resolve_github_token, submit_artifact
 from crowdlora.train import run_training
 from crowdlora.verify import (
     SubmissionVerificationError,
@@ -76,12 +77,19 @@ def run(
     ] = False,
     dry_run: Annotated[
         bool,
-        typer.Option("--dry-run", help="Run full pipeline and create verified ZIP without opening a PR"),
+        typer.Option("--dry-run", help="Run full pipeline and create verified ZIP without sending"),
     ] = False,
     no_submit: Annotated[
         bool,
         typer.Option("--no-submit", help="Stop before submission step"),
     ] = False,
+    via: Annotated[
+        SubmissionTransport,
+        typer.Option(
+            "--via",
+            help="Submission transport ('auto': GitHub if authed else anonymous Drive, 'github', or 'anonymous')",
+        ),
+    ] = "auto",
     allow_cpu_train: Annotated[
         bool,
         typer.Option("--allow-cpu-train", help="Force local CPU training instead of dataset-only mode"),
@@ -91,7 +99,7 @@ def run(
         typer.Option("--max-steps", help="Optional max_steps override for testing"),
     ] = None,
 ) -> None:
-    """参加者用の一括実行: GPU確認 → 初回同意 → collect → clean → train/eval → PR提出。"""
+    """参加者用の一括実行: GPU確認 → 初回同意 → collect → clean → train/eval → 自動提出。"""
     cfg = load_config(config_path)
     try:
         run_participant_pipeline(
@@ -102,6 +110,7 @@ def run(
             assume_yes=yes,
             dry_run=dry_run,
             no_submit=no_submit,
+            submit_via=via,
             allow_cpu_train=allow_cpu_train,
             max_steps_override=max_steps,
             console=console,
@@ -251,14 +260,21 @@ def submit(
     ] = Path("work/submissions_out"),
     dry_run: Annotated[
         bool,
-        typer.Option("--dry-run", help="Validate and write local ZIP without sending to GitHub"),
+        typer.Option("--dry-run", help="Validate and write local ZIP without sending"),
     ] = False,
+    via: Annotated[
+        SubmissionTransport,
+        typer.Option(
+            "--via",
+            help="Submission transport ('auto': GitHub if authed else anonymous Drive, 'github', or 'anonymous')",
+        ),
+    ] = "auto",
     yes: Annotated[
         bool,
         typer.Option("--yes", "-y", help="Explicitly confirm opt-in consent without interactive prompt"),
     ] = False,
 ) -> None:
-    """アダプター(safetensors)または洗浄済み公開データを共有GitHubリポジトリへPR提出する。"""
+    """アダプター(safetensors)または洗浄済み公開データを自動提出する（GitHub PR またはアカウント不要の匿名 Drive 受付）。"""
     cfg = load_config(config_path)
     if adapter_dir is None and dataset_path is None:
         console.print("[bold red]エラー:[/bold red] `--adapter` または `--dataset` のどちらかを指定してください。")
@@ -272,6 +288,7 @@ def submit(
             bundle_dir=bundle_dir,
             dry_run=dry_run,
             assume_yes=yes,
+            via=via,
             console=console,
         )
     except ConsentDeclinedError as exc:
@@ -283,6 +300,11 @@ def submit(
 
     if result.pr_url:
         console.print(f"[bold green]PR 作成成功:[/bold green] {result.pr_url}")
+    elif result.transport == "anonymous":
+        console.print(
+            f"[bold green]匿名提出成功（アカウント不要）:[/bold green] "
+            f"submission_id={result.submission_id}, receipt={result.receipt_id}"
+        )
     else:
         console.print(f"[yellow]{result.note}[/yellow]")
     console.print(f"[cyan]検証済みZIP:[/cyan] {result.bundle_zip}")
@@ -656,6 +678,49 @@ def fetch_submissions_cmd(
     for it in items:
         table.add_row(f"#{it.pr_number}", it.pr_author, it.submission_id, str(it.local_dir))
     console.print(table)
+
+
+@app.command(name="unpack-submissions")
+def unpack_submissions_cmd(
+    inbox_path: Annotated[
+        Path,
+        typer.Option(
+            "--inbox",
+            "-i",
+            help="Directory (or single .zip) containing anonymous Google Drive / local submission ZIPs",
+        ),
+    ] = Path("work/drive_inbox"),
+    output_dir: Annotated[
+        Path,
+        typer.Option("--output", "-o", help="Output directory for verified adapters/ and datasets/"),
+    ] = Path("work/drive_submissions"),
+    config_path: Annotated[
+        Path,
+        typer.Option("--config", "-c", help="Path to config.yaml"),
+    ] = DEFAULT_CONFIG_PATH,
+) -> None:
+    """メンテナ専用: Google Drive 等で回収した匿名提出 ZIP 群を安全展開・厳格検証して振り分ける。"""
+    cfg = load_config(config_path)
+    report = unpack_submission_zips(config=cfg, inbox_path=inbox_path, output_dir=output_dir)
+
+    table = Table(title=f"Unpacked & Verified Submissions -> {output_dir}")
+    table.add_column("Submission", style="cyan")
+    table.add_column("Category")
+    table.add_column("Status")
+    table.add_column("Details")
+    for p in report.accepted_adapters:
+        table.add_row(p.name, "adapter", "[bold green]ACCEPTED[/bold green]", str(p))
+    for p in report.accepted_datasets:
+        table.add_row(p.name, "dataset", "[bold green]ACCEPTED[/bold green]", str(p))
+    for zp, reason in report.rejected:
+        table.add_row(zp.name, "-", "[bold red]REJECTED[/bold red]", reason)
+    console.print(table)
+
+    console.print(
+        f"[bold green]Accepted:[/bold green] adapters={len(report.accepted_adapters)}, "
+        f"datasets={len(report.accepted_datasets)} | "
+        f"[bold red]Rejected:[/bold red] {len(report.rejected)}"
+    )
 
 
 @app.command(name="build-replay")

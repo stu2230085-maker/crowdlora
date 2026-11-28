@@ -108,6 +108,22 @@ def render_consent_disclosure(
         origin = src.source_url_template or src.rest_base_url or src.dataset or ""
         src_table.add_row(src.name, src.lang, src.license, origin)
 
+    anon_url = (
+        os.environ.get("CROWDLORA_SUBMIT_URL", "").strip()
+        or config.repository.anonymous_submit_url
+    )
+    if anon_url:
+        dest_desc = (
+            f"  - 送信先（アカウント不要・匿名提出）: メンテナ管理の Google Drive 受付窓口 (`{anon_url}`)\n"
+            f"    ※ GitHub 認証済みの場合は `https://github.com/{config.repository.github_repo}` への軽量ポインタ PR も利用可能\n"
+            "  - 送信方式: 検証済み `.zip` のみを HTTPS で送信（アカウント情報・ローカルファイル・トークン等は一切送信しません）\n"
+        )
+    else:
+        dest_desc = (
+            f"  - 送信先: GitHub 公開リポジトリ `https://github.com/{config.repository.github_repo}` への軽量ポインタ Pull Request\n"
+            "  - 重み/データ本体の配置先: 参加者フォーク上の GitHub Release アセット（Git履歴肥大化ゼロ・公開無料枠）\n"
+        )
+
     if mode == "train":
         download_desc = (
             "  - CUDA対応 PyTorch / 学習ライブラリ（約 3〜4 GB、初回のみ）\n"
@@ -115,25 +131,23 @@ def render_consent_disclosure(
             "  - 公開教材テキスト（数 MB）"
         )
         upload_desc = (
-            f"  - 送信先: GitHub 公開リポジトリ `https://github.com/{config.repository.github_repo}` への軽量ポインタ Pull Request\n"
-            "  - 重みファイルの配置先: 参加者フォーク上の GitHub Release アセット（Git履歴肥大化ゼロ・公開無料枠）\n"
+            f"{dest_desc}"
             "  - 送信するファイル（アダプター提出・safetensors限定）:\n"
-            "      1) `adapter_model.safetensors`（学習済みLoRA重みのみ・pickle禁止 → Release アセットへ保存）\n"
-            "      2) `manifest.json`（Release URL・SHA-256・サイズ → PRへ記載）\n"
-            "      3) `adapter_config.json`（LoRA構造設定 → PRへ記載）\n"
-            "      4) `metadata.json`（config_hash、サンプル数、評価スコア、ライブラリバージョン、収集元とライセンス、作成日時 → PRへ記載）"
+            "      1) `adapter_model.safetensors`（学習済みLoRA重みのみ・pickle禁止）\n"
+            "      2) `adapter_config.json`（LoRA構造設定）\n"
+            "      3) `metadata.json`（config_hash、サンプル数、評価スコア、ライブラリバージョン、収集元とライセンス、作成日時）\n"
+            "      ※ GitHub PR 経由の場合は Release ポインタ `manifest.json` を PR へ記載"
         )
     else:
         download_desc = (
             "  - 公開教材テキストのみ（数 MB・巨大な CUDA PyTorch やベースモデルはダウンロードしません）"
         )
         upload_desc = (
-            f"  - 送信先: GitHub 公開リポジトリ `https://github.com/{config.repository.github_repo}` への軽量ポインタ Pull Request\n"
-            "  - データ本体の配置先: 参加者フォーク上の GitHub Release アセット（Git履歴肥大化ゼロ）\n"
+            f"{dest_desc}"
             "  - 送信するファイル（GPUなし環境・洗浄済み公開データのみ提出）:\n"
-            "      1) `dataset.jsonl`（公開収集元から取得し、PII・シークレット除去済みの学習用データ → Release アセットへ保存）\n"
-            "      2) `manifest.json`（Release URL・SHA-256・サイズ → PRへ記載）\n"
-            "      3) `data_metadata.json`（config_hash、サンプル数、ライブラリバージョン、収集元とライセンス、作成日時 → PRへ記載）"
+            "      1) `dataset.jsonl`（公開収集元から取得し、PII・シークレット除去済みの学習用データ）\n"
+            "      2) `data_metadata.json`（config_hash、サンプル数、ライブラリバージョン、収集元とライセンス、作成日時）\n"
+            "      ※ GitHub PR 経由の場合は Release ポインタ `manifest.json` を PR へ記載"
         )
 
     body = (

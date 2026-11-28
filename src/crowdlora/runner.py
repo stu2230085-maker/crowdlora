@@ -16,7 +16,7 @@ from crowdlora.collect import collect_dataset
 from crowdlora.config import AppConfig
 from crowdlora.consent import ensure_consent
 from crowdlora.hardware import HardwareInfo, detect_hardware
-from crowdlora.submit import SubmissionResult, submit_artifact
+from crowdlora.submit import SubmissionResult, SubmissionTransport, submit_artifact
 from crowdlora.train import run_training
 
 
@@ -41,6 +41,7 @@ def run_participant_pipeline(
     no_submit: bool = False,
     allow_cpu_train: bool = False,
     max_steps_override: int | None = None,
+    submit_via: SubmissionTransport = "auto",
     consent_path: Path | None = None,
     console: Console | None = None,
     input_fn: Callable[[str], str] | None = None,
@@ -135,12 +136,12 @@ def run_participant_pipeline(
     else:
         out.print("[yellow]Step 4/5: GPUなし環境のため学習をスキップし、洗浄済みデータのみ提出します。[/yellow]")
 
-    # Step 5: Verified Submission (PR or dry-run bundle)
+    # Step 5: Verified Submission (GitHub PR, anonymous Drive endpoint, or dry-run bundle)
     sub_result: SubmissionResult | None = None
     if no_submit:
         out.print("[yellow]Step 5/5: --no-submit 指定のため提出をスキップしました。[/yellow]")
     else:
-        out.print("[bold cyan]Step 5/5: 提出物を最終検証して GitHub PR を作成しています...[/bold cyan]")
+        out.print("[bold cyan]Step 5/5: 提出物を最終検証して送信しています...[/bold cyan]")
         sub_result = submit_artifact(
             config=config,
             adapter_dir=trained_dir if mode == "train" else None,
@@ -148,6 +149,7 @@ def run_participant_pipeline(
             bundle_dir=bundle_dir,
             dry_run=dry_run,
             assume_yes=True,  # Already explicitly verified & recorded in Step 2 above
+            via=submit_via,
             consent_path=consent_path,
             console=out,
             token_override=token_override,
@@ -156,6 +158,11 @@ def run_participant_pipeline(
         )
         if sub_result.pr_url:
             out.print(f"[bold green]PR 提出完了！[/bold green] {sub_result.pr_url}")
+        elif sub_result.transport == "anonymous":
+            out.print(
+                f"[bold green]匿名提出完了！（アカウント不要）[/bold green] "
+                f"submission_id={sub_result.submission_id} (receipt={sub_result.receipt_id})"
+            )
         else:
             out.print(f"[yellow]{sub_result.note}[/yellow]")
             out.print(f"[cyan]検証済みバックアップZIP:[/cyan] {sub_result.bundle_zip}")

@@ -126,8 +126,10 @@ round:
   merge_origin: "zero"
   max_domain_regression_pct: 1.0
 
-# 共有リポジトリ設定（HFアカウント不要・バイナリは GitHub Releases へ逃がし Git 履歴は軽量維持）
+# 共有リポジトリ設定（HFアカウント不要・バイナリは GitHub Releases または匿名 Google Drive 受付へ保存）
 repository:
   github_repo: "stu2230085-maker/crowdlora"
   submissions_dir: "submissions"
   hf_repo: null
+  # 参加者が GitHub アカウント無しで自動提出できる GAS 受付 URL（docs/gas_receiver/README.md 参照）
+  anonymous_submit_url: null
