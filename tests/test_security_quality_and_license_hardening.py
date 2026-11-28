@@ -449,11 +449,11 @@ def test_launchers_pin_tag_verify_gh_checksums_and_consent_before_cuda() -> None
     assert sh_check.returncode == 0, sh_check.stderr
 
     # Issue #1: Pinned tag ref & gh SHA-256 verification
-    assert "v0.1.0" in run_sh
+    assert "v0.1.1" in run_sh
     assert "checksums.txt" in run_sh and "sha256sum" in run_sh
-    assert "v0.1.0" in run_ps1
+    assert "v0.1.1" in run_ps1
     assert "checksums.txt" in run_ps1 and "Get-FileHash" in run_ps1 and "SHA256" in run_ps1
-    assert 'REPO_REF = "v0.1.0"' in colab_src
+    assert 'REPO_REF = "v0.1.1"' in colab_src
 
     # Issue #6: Consent MUST appear strictly before `--extra cuda` in all 3 launchers!
     assert run_sh.index("crowdlora consent --accept") < run_sh.index("--extra cuda")

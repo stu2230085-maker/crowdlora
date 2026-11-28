@@ -1,13 +1,13 @@
 # CrowdLoRA 1-command launcher for Windows PowerShell
 # Usage (pinned release tag recommended):
-#   irm https://raw.githubusercontent.com/stu2230085-maker/crowdlora/v0.1.0/scripts/run.ps1 | iex
+#   irm https://raw.githubusercontent.com/stu2230085-maker/crowdlora/v0.1.1/scripts/run.ps1 | iex
 
 $ErrorActionPreference = "Stop"
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 $env:PYTHONUTF8 = "1"
 
 $RepoSlug = if ($env:CROWDLORA_REPO) { $env:CROWDLORA_REPO } else { "stu2230085-maker/crowdlora" }
-$Ref      = if ($env:CROWDLORA_REF) { $env:CROWDLORA_REF } elseif ($env:CROWDLORA_BRANCH) { $env:CROWDLORA_BRANCH } else { "v0.1.0" }
+$Ref      = if ($env:CROWDLORA_REF) { $env:CROWDLORA_REF } elseif ($env:CROWDLORA_BRANCH) { $env:CROWDLORA_BRANCH } else { "v0.1.1" }
 $BaseDir  = if ($env:CROWDLORA_HOME) { $env:CROWDLORA_HOME } else { Join-Path $HOME ".crowdlora" }
 $RepoDir  = Join-Path $BaseDir "repo"
 $WorkDir  = Join-Path $BaseDir "work"
