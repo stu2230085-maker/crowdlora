@@ -17,6 +17,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Literal
+from urllib.parse import parse_qs, urlparse
 
 import httpx
 from rich.console import Console
@@ -36,6 +37,13 @@ from crowdlora.verify import (
 )
 
 GITHUB_API_BASE = "https://api.github.com"
+SubmissionTransport = Literal["auto", "github", "anonymous"]
+
+_ALLOWED_GAS_REDIRECT_HOSTS = (
+    "script.google.com",
+    "script.googleusercontent.com",
+)
+_RESUMABLE_CHUNK_BYTES = 8 * 1024 * 1024  # 8 MiB (strict multiple of Google Drive's 256 KiB chunk requirement)
 
 
 @dataclass
@@ -48,6 +56,8 @@ class SubmissionResult:
     branch_name: str | None = None
     asset_url: str | None = None
     asset_sha256: str | None = None
+    transport: Literal["github", "anonymous", "local_only"] = "local_only"
+    receipt_id: str | None = None
     dry_run: bool = False
     note: str = ""
 
@@ -428,6 +438,175 @@ def create_github_pr_via_api(
         raise RuntimeError(f"GitHub PR submission failed: {safe_msg}") from None
 
 
+_GAS_EXEC_PATH_RE = re.compile(
+    r"^/(?:macros|a/macros/[A-Za-z0-9.-]+)/s/[A-Za-z0-9_-]+/exec$"
+)
+
+
+def resolve_anonymous_submit_url(
+    config: AppConfig,
+    override: str | None = None,
+) -> str | None:
+    """Resolve optional anonymous GAS submission URL from override, env, or config.yaml."""
+    raw = (
+        override
+        if override is not None
+        else os.environ.get("CROWDLORA_SUBMIT_URL", "").strip()
+        or config.repository.anonymous_submit_url
+    )
+    if not raw:
+        return None
+    return raw.strip()
+
+
+def validate_anonymous_endpoint_url(url: str) -> str:
+    """Ensure anonymous submission endpoint is an HTTPS Google Apps Script Web App URL."""
+    cleaned = url.strip()
+    parsed = urlparse(cleaned)
+    if parsed.scheme != "https":
+        raise ValueError(f"Anonymous submit URL must use https://, got: {url!r}")
+    if parsed.netloc.lower() != "script.google.com":
+        raise ValueError(
+            f"Anonymous submit URL host must be script.google.com, got: {parsed.netloc!r}"
+        )
+    if parsed.query or parsed.fragment or ".." in parsed.path:
+        raise ValueError(f"Anonymous submit URL must not contain query/fragment/traversal: {url!r}")
+    if not _GAS_EXEC_PATH_RE.match(parsed.path):
+        raise ValueError(
+            "Anonymous submit URL must match https://script.google.com/macros/s/<id>/exec "
+            f"(or /a/macros/<domain>/s/<id>/exec), got: {url!r}"
+        )
+    return cleaned
+
+
+def validate_drive_resumable_upload_url(url: str) -> str:
+    """Strictly verify upload_url returned by GAS points ONLY to Google Drive resumable upload API."""
+    cleaned = url.strip()
+    parsed = urlparse(cleaned)
+    if parsed.scheme != "https":
+        raise ValueError(f"Drive upload URL must use https://, got: {url!r}")
+    if parsed.netloc.lower() != "www.googleapis.com":
+        raise ValueError(
+            f"Drive upload URL host must be www.googleapis.com (SSRF guard), got: {parsed.netloc!r}"
+        )
+    if parsed.path != "/upload/drive/v3/files":
+        raise ValueError(f"Unexpected Drive upload URL path: {parsed.path!r}")
+    qs = parse_qs(parsed.query)
+    if qs.get("uploadType") != ["resumable"] or not qs.get("upload_id"):
+        raise ValueError("Drive upload URL missing required uploadType=resumable or upload_id")
+    return cleaned
+
+
+def upload_bundle_anonymously(
+    endpoint_url: str,
+    bundle_zip: Path,
+    submission_id: str,
+    kind: Literal["adapter", "dataset"],
+    metadata: SubmissionMetadata,
+    transport: httpx.BaseTransport | None = None,
+    chunk_bytes: int = _RESUMABLE_CHUNK_BYTES,
+) -> tuple[str, str]:
+    """Upload a verified submission ZIP to maintainer's Google Drive via GAS resumable session (zero accounts).
+
+    Returns (receipt_id, bundle_sha256).
+    """
+    validated_endpoint = validate_anonymous_endpoint_url(endpoint_url)
+    total_size = bundle_zip.stat().st_size
+    if total_size <= 0:
+        raise ValueError(f"Submission bundle is empty: {bundle_zip}")
+    bundle_sha256 = compute_file_sha256(bundle_zip)
+
+    # Only send non-personal submission metadata; zero local paths, env vars, or tokens
+    init_payload = {
+        "action": "init_upload",
+        "submission_id": submission_id,
+        "kind": kind,
+        "filename": bundle_zip.name,
+        "size_bytes": total_size,
+        "bundle_sha256": bundle_sha256,
+        "config_hash": metadata.config_hash,
+        "base_model": metadata.base_model,
+        "sample_count": metadata.sample_count,
+        "eval_score": metadata.eval_score,
+        "licenses": list(metadata.licenses),
+        "created_at": metadata.created_at,
+    }
+
+    try:
+        with httpx.Client(
+            headers={"User-Agent": "CrowdLoRA/0.1"},
+            timeout=180.0,
+            follow_redirects=False,
+            transport=transport,
+        ) as client:
+            # Step 1: Request single-use Drive resumable upload URL from GAS Web App
+            resp = client.post(validated_endpoint, json=init_payload)
+            for _ in range(5):
+                if resp.status_code not in (301, 302, 303, 307, 308):
+                    break
+                loc = resp.headers.get("Location", "").strip()
+                if not loc:
+                    raise ValueError("Empty redirect Location from GAS receiver")
+                loc_parsed = urlparse(loc)
+                if (
+                    loc_parsed.scheme != "https"
+                    or loc_parsed.netloc.lower() not in _ALLOWED_GAS_REDIRECT_HOSTS
+                ):
+                    raise ValueError(
+                        f"Disallowed GAS redirect target: {loc_parsed.scheme}://{loc_parsed.netloc}"
+                    )
+                if resp.status_code in (307, 308):
+                    resp = client.post(loc, json=init_payload)
+                else:
+                    resp = client.get(loc)
+            else:
+                raise ValueError("Too many redirects from GAS anonymous receiver")
+
+            resp.raise_for_status()
+            data = resp.json()
+            if not isinstance(data, dict) or not data.get("ok"):
+                err_detail = data.get("error") if isinstance(data, dict) else str(data)
+                raise ValueError(f"GAS receiver rejected submission: {err_detail}")
+
+            upload_url = validate_drive_resumable_upload_url(str(data.get("upload_url") or ""))
+
+            # Step 2: Stream verified ZIP directly to Google Drive via the single-file session URI
+            receipt_id = submission_id
+            with bundle_zip.open("rb") as fin:
+                offset = 0
+                while offset < total_size:
+                    chunk = fin.read(chunk_bytes)
+                    if not chunk:
+                        break
+                    end = offset + len(chunk) - 1
+                    put_resp = client.put(
+                        upload_url,
+                        headers={
+                            "Content-Type": "application/zip",
+                            "Content-Length": str(len(chunk)),
+                            "Content-Range": f"bytes {offset}-{end}/{total_size}",
+                        },
+                        content=chunk,
+                    )
+                    is_last = end + 1 >= total_size
+                    if is_last:
+                        if put_resp.status_code not in (200, 201):
+                            put_resp.raise_for_status()
+                        try:
+                            drive_meta = put_resp.json()
+                            if isinstance(drive_meta, dict) and drive_meta.get("id"):
+                                receipt_id = str(drive_meta["id"])
+                        except ValueError:
+                            pass
+                    elif put_resp.status_code not in (200, 201, 308):
+                        put_resp.raise_for_status()
+                    offset = end + 1
+
+            return receipt_id, bundle_sha256
+    except (httpx.HTTPError, KeyError, ValueError, OSError) as exc:
+        raise RuntimeError(f"Anonymous Google Drive submission failed: {exc}") from None
+
+
 def submit_artifact(
     config: AppConfig,
     adapter_dir: Path | None = None,
@@ -435,6 +614,8 @@ def submit_artifact(
     bundle_dir: Path = Path("work/submissions_out"),
     dry_run: bool = False,
     assume_yes: bool = False,
+    via: SubmissionTransport = "auto",
+    anonymous_url_override: str | None = None,
     consent_path: Path | None = None,
     console: Console | None = None,
     input_fn: Callable[[str], str] | None = None,
@@ -442,7 +623,7 @@ def submit_artifact(
     interactive_gh_login: bool = True,
     http_transport: httpx.BaseTransport | None = None,
 ) -> SubmissionResult:
-    """Verify, require opt-in consent, bundle .zip, upload payload to Release, and open pointer PR."""
+    """Verify, require opt-in consent, bundle .zip, and submit via GitHub PR or anonymous Drive receiver."""
     if (adapter_dir is None) == (dataset_path is None):
         raise ValueError("Specify exactly one of adapter_dir or dataset_path")
 
@@ -482,11 +663,66 @@ def submit_artifact(
                 repo_subpath=repo_subpath,
                 bundle_zip=bundle_zip,
                 asset_sha256=asset_sha256,
+                transport="local_only",
                 dry_run=True,
                 note="dry-run のためネットワーク送信をスキップし、検証済みZIPのみ作成しました。",
             )
 
-        token = token_override or resolve_github_token(
+        anon_url = resolve_anonymous_submit_url(config, override=anonymous_url_override)
+
+        # Explicit anonymous mode: zero GitHub authentication required
+        if via == "anonymous":
+            if not anon_url:
+                raise ValueError(
+                    "匿名提出先 URL が未設定です。config.yaml の repository.anonymous_submit_url "
+                    "または環境変数 CROWDLORA_SUBMIT_URL を設定してください。"
+                )
+            receipt_id, bundle_sha = upload_bundle_anonymously(
+                endpoint_url=anon_url,
+                bundle_zip=bundle_zip,
+                submission_id=submission_id,
+                kind=kind,
+                metadata=metadata,
+                transport=http_transport,
+            )
+            return SubmissionResult(
+                kind=kind,
+                submission_id=submission_id,
+                repo_subpath=repo_subpath,
+                bundle_zip=bundle_zip,
+                asset_sha256=bundle_sha,
+                transport="anonymous",
+                receipt_id=receipt_id,
+                note="アカウント不要の匿名受付（Google Drive）へ検証済み ZIP を送信しました。",
+            )
+
+        # Hybrid auto routing: prefer existing non-interactive GitHub token if present,
+        # otherwise use anonymous Drive receiver seamlessly without prompting for GitHub login!
+        existing_token = token_override or resolve_github_token(
+            interactive_login=False,
+            console=console,
+        )
+        if via == "auto" and not existing_token and anon_url:
+            receipt_id, bundle_sha = upload_bundle_anonymously(
+                endpoint_url=anon_url,
+                bundle_zip=bundle_zip,
+                submission_id=submission_id,
+                kind=kind,
+                metadata=metadata,
+                transport=http_transport,
+            )
+            return SubmissionResult(
+                kind=kind,
+                submission_id=submission_id,
+                repo_subpath=repo_subpath,
+                bundle_zip=bundle_zip,
+                asset_sha256=bundle_sha,
+                transport="anonymous",
+                receipt_id=receipt_id,
+                note="アカウント不要の匿名受付（Google Drive）へ検証済み ZIP を自動送信しました。",
+            )
+
+        token = existing_token or resolve_github_token(
             interactive_login=interactive_gh_login,
             console=console,
         )
@@ -498,8 +734,9 @@ def submit_artifact(
                 bundle_zip=bundle_zip,
                 asset_sha256=asset_sha256,
                 pr_url=None,
+                transport="local_only",
                 note=(
-                    "GitHub 認証が未設定のため自動PR作成をスキップしました。"
+                    "GitHub 認証および匿名受付 URL が未設定のため自動送信をスキップしました。"
                     "検証済みパッケージをローカルに保存しました。`gh auth login --web` 実行後、"
                     "`crowdlora submit` を再実行するとそのまま自動PR提出できます。"
                 ),
@@ -524,5 +761,6 @@ def submit_artifact(
             branch_name=branch_name,
             asset_url=asset_url,
             asset_sha256=uploaded_sha,
+            transport="github",
             note="Release アセットをアップロードし、軽量ポインタ PR を作成しました（Git履歴へのバイナリ追加 0B）。",
         )
