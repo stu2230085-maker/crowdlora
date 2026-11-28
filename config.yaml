@@ -132,4 +132,4 @@ repository:
   submissions_dir: "submissions"
   hf_repo: null
   # 参加者が GitHub アカウント無しで自動提出できる GAS 受付 URL（docs/gas_receiver/README.md 参照）
-  anonymous_submit_url: null
+  anonymous_submit_url: "https://script.google.com/macros/s/AKfycbzmJnR5XEqFJnJCeZqcJpcEb0iMEgkQ0qH_OqXWBfW74LQA8zYmSlE1YjmwaKK1IhDLew/exec"
