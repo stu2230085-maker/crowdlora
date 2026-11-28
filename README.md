@@ -52,15 +52,19 @@ CrowdLoRA は **初回実行時（および `config.yaml` の収集元・送信�
 - 環境変数、APIキー、認証トークン、SSH鍵、OSユーザー名・ローカルディレクトリ情報
 - トークンやAPIキーはコードにもログにも一切出力・ハードコードしません
 
-### 送信先と送信するファイル
-- **送信先**: 公開 GitHub リポジトリ `https://github.com/stu2230085-maker/crowdlora` への Pull Request（初回提出時のみ GitHub 公式のブラウザワンクリック認証を使用します。認証をスキップした場合もローカルに検証済み `.zip` が保存されます）
+### 送信先と送信するファイル（Git 容量ゼロ肥大化設計）
+Git リポジトリの容量制限（推奨 1GB / 警告 5GB）を回避するため、**バイナリや大容量ファイルは Git コミットに一切含めず、公開リポジトリ無制限枠の GitHub Releases アセットに分離保存**します。
+
+- **送信先**: 公開 GitHub リポジトリ `https://github.com/stu2230085-maker/crowdlora` への軽量ポインタ Pull Request（合計 5KB 未満）＋ 参加者フォーク上の GitHub Release アセット（初回提出時のみ GitHub 公式ブラウザワンクリック認証を使用。スキップ時も検証済み `.zip` をローカル保存）
 - **GPU あり環境（アダプター提出: `submissions/adapters/<id>/`）**:
-  1. `adapter_model.safetensors`（学習済み LoRA 重みのみ。`.bin` / `.pt` / `.pkl` 等の pickle 形式は提出前・CI・マージ時すべてで厳格拒否）
-  2. `adapter_config.json`（LoRA rank / alpha / target_modules）
-  3. `metadata.json`（`config_hash`、サンプル数、共通評価スコア、ライブラリバージョン、収集元とライセンス一覧、作成日時）
+  1. `adapter_model.safetensors`（学習済み LoRA 重みのみ → 参加者フォークの GitHub Release アセットへ保存。`.bin` / `.pt` / `.pkl` 等は提出前・CI・マージ時すべてで厳格拒否）
+  2. `manifest.json`（Release ダウンロード URL・SHA-256 ハッシュ・サイズ → PR へ記載）
+  3. `adapter_config.json`（LoRA rank / alpha / target_modules → PR へ記載）
+  4. `metadata.json`（`config_hash`、サンプル数、共通評価スコア、ライブラリバージョン、収集元とライセンス一覧、作成日時 → PR へ記載）
 - **GPU なし環境（データのみ提出: `submissions/datasets/<id>/`）**:
-  1. `dataset.jsonl`（公開収集元から取得し、PII・シークレット除去およびスキーマ検証済みの学習用 JSONL）
-  2. `data_metadata.json`（`config_hash`、サンプル数、ライブラリバージョン、収集元とライセンス一覧、作成日時）
+  1. `dataset.jsonl`（PII・シークレット除去＆スキーマ検証済み → 参加者フォークの GitHub Release アセットへ保存）
+  2. `manifest.json`（Release URL・SHA-256・サイズ → PR へ記載）
+  3. `data_metadata.json`（`config_hash`、サンプル数、ライブラリバージョン、収集元とライセンス一覧、作成日時 → PR へ記載）
 
 いつでも `uv run crowdlora consent --revoke` で同意を取り消せます。
 
@@ -69,7 +73,7 @@ CrowdLoRA は **初回実行時（および `config.yaml` の収集元・送信�
 ## CLI コマンド一覧
 
 ```bash
-# 参加者向け一括実行（GPU確認 → 同意 → collect → clean → train/eval → PR提出）
+# 参加者向け一括実行（GPU確認 → 同意 → collect → clean → train/eval → 軽量ポインタPR提出）
 uv run crowdlora run
 uv run crowdlora run --dry-run        # PR送信せず検証済みZIPまでローカル確認
 
@@ -83,16 +87,18 @@ uv run crowdlora submit --adapter work/adapter
 uv run crowdlora submit --dataset work/data/clean.jsonl
 uv run crowdlora consent --revoke     # 保存済み同意の撤回
 
-# メンテナ向け：検証・品質ゲート・重み付けマージ比較
-uv run crowdlora verify submissions/adapters/<id>
-uv run crowdlora merge --submissions submissions --output work/merged_adapter --compare
+# メンテナ向け：mainを一切肥大化させずに回収 → 検証＆比較マージ → GitHub Release公開＆次ラウンド更新
+uv run crowdlora fetch-submissions --output work/pr_submissions
+uv run crowdlora verify work/pr_submissions/adapters/<id>
+uv run crowdlora merge --submissions work/pr_submissions --output work/merged_adapter --compare
+uv run crowdlora release --adapter work/merged_adapter --bump-config
 ```
 
 ---
 
 ## マージ済みアダプターの使い方（使う側での統合）
 
-メンテナ側の RAM・ディスク容量を節約するため、配布物は **マージ済み LoRA アダプター単体（`safetensors`、約35MB）** までとしています。利用時は以下の数行でベースモデルに適用（必要なら `merge_and_unload()` で統合）できます。
+メンテナ側の RAM・ディスク容量と Git 容量を節約するため、配布物は **GitHub Releases 上のマージ済み LoRA アダプター単体（`safetensors`、約35MB）** までとしています。利用時は以下の数行でベースモデルに適用（必要なら `merge_and_unload()` で統合）できます。
 
 ```python
 import torch
@@ -125,5 +131,5 @@ uv run ruff check src tests
 
 - [x] **Phase 1 (MVP)**: `config.yaml` / `uv.lock` 固定、`collect` → `clean` → `train`（中断再開）→ `verify` / `merge`、必須テスト
 - [x] **Phase 2 (評価＆品質ゲート)**: 共通評価セット `benchmarks/eval_set.jsonl`、`eval`、悪化アダプター除外の品質ゲート、`linear` / `ties` / `dare_ties` / `dare_linear` 横並び比較
-- [x] **Phase 3 (配布＆1コマンド体験)**: 初回オプトイン同意フロー、GitHub PR 自動提出（`submit`）、一括実行（`run`）、`scripts/run.sh`・`scripts/run.ps1`、Colab 1セルノートブック、GitHub Actions 自動検証CI、README整備
-- [x] **Phase 4 (ラウンド制設計)**: マージ済みアダプターを次ラウンドの出発点にする省メモリ・ゼロサーバー運用設計メモ（[`docs/round_design.md`](docs/round_design.md)）
+- [x] **Phase 3 (配布＆1コマンド体験)**: 初回オプトイン同意フロー、軽量ポインタ PR＋GitHub Releases ゼロ肥大化提出（`submit`）、一括実行（`run`）、`scripts/run.sh`・`scripts/run.ps1`、Colab 1セルノートブック、GitHub Actions 自動検証CI、README整備
+- [x] **Phase 4 (ラウンド制本実装＆設計メモ)**: Warm-Start 親継承学習、親からの積空間差分マージ（`parent_delta`）、ドメイン別劣化ガード、`fetch-submissions` / `release --bump-config`（[`docs/round_design.md`](docs/round_design.md)）

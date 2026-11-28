@@ -1,10 +1,11 @@
-"""Verified packaging and GitHub Pull Request submission (no HF/Cloudflare account needed)."""
+"""Zero-bloat GitHub Release asset upload + lightweight pointer PR submission."""
 
 from __future__ import annotations
 
 import base64
 import json
 import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -22,7 +23,8 @@ from rich.console import Console
 
 from crowdlora.config import AppConfig
 from crowdlora.consent import ensure_consent
-from crowdlora.schema import SubmissionMetadata, utc_now_iso
+from crowdlora.remote import compute_file_sha256
+from crowdlora.schema import ReleaseAssetManifest, SubmissionMetadata, utc_now_iso
 from crowdlora.train import (
     collect_library_versions,
     load_validated_records,
@@ -44,6 +46,8 @@ class SubmissionResult:
     bundle_zip: Path
     pr_url: str | None = None
     branch_name: str | None = None
+    asset_url: str | None = None
+    asset_sha256: str | None = None
     dry_run: bool = False
     note: str = ""
 
@@ -80,7 +84,6 @@ def stage_adapter_submission(
     stage_dir.mkdir(parents=True, exist_ok=True)
     for fname in ("adapter_model.safetensors", "adapter_config.json", "metadata.json"):
         shutil.copy2(adapter_dir / fname, stage_dir / fname)
-    # Re-verify staged copy so nothing unintended can slip in
     reverified = verify_submission_dir(stage_dir, config=config)
     return reverified.metadata
 
@@ -188,26 +191,30 @@ def _build_pr_body(
     kind: Literal["adapter", "dataset"],
     submission_id: str,
     metadata: SubmissionMetadata,
+    manifest: ReleaseAssetManifest,
 ) -> str:
-    kind_label = "LoRA Adapter (`safetensors`)" if kind == "adapter" else "Cleaned Public Dataset (`jsonl`)"
+    kind_label = "LoRA Adapter (`safetensors` via GitHub Release)" if kind == "adapter" else "Cleaned Public Dataset (`jsonl` via GitHub Release)"
     score_line = f"{metadata.eval_score:.4f}" if metadata.eval_score is not None else "N/A (dataset-only)"
     sources_md = "\n".join(
         f"- `{s.source_name}` ({s.license}): {s.count} samples" for s in metadata.sources
     )
+    size_mb = manifest.asset_size_bytes / (1024 * 1024)
     return (
-        f"## CrowdLoRA Automated Submission (`{submission_id}`)\n\n"
+        f"## CrowdLoRA Zero-Bloat Submission (`{submission_id}`)\n\n"
         f"- **Type**: {kind_label}\n"
         f"- **Base Model**: `{metadata.base_model}`\n"
         f"- **Config Hash**: `{metadata.config_hash}`\n"
         f"- **Sample Count**: {metadata.sample_count}\n"
         f"- **Eval Score**: {score_line}\n"
         f"- **Licenses**: {', '.join(metadata.licenses)}\n"
+        f"- **Release Asset**: {manifest.asset_url} ({size_mb:.2f} MB)\n"
+        f"- **Asset SHA-256**: `{manifest.asset_sha256}`\n"
         f"- **Created At**: `{metadata.created_at}`\n\n"
         f"### Data Sources\n{sources_md}\n\n"
-        f"### Safety Checklist (Verified Client-Side)\n"
+        f"### Safety & Zero-Bloat Checklist\n"
         f"- [x] Opt-in consent granted before collection/upload\n"
-        f"- [x] No local personal files, chat logs, env vars, or API keys included\n"
-        f"- [x] Strict safetensors-only / schema & PII verification passed\n"
+        f"- [x] Binary payload hosted on contributor's GitHub Release (0 bytes of binary committed to Git history)\n"
+        f"- [x] Strict safetensors-only / schema, SHA-256 & PII verification passed\n"
     )
 
 
@@ -221,12 +228,22 @@ def create_github_pr_via_api(
     token: str,
     api_base: str = GITHUB_API_BASE,
     transport: httpx.BaseTransport | None = None,
-) -> tuple[str, str]:
-    """Create a Pull Request containing staged files using GitHub REST API (no local git required)."""
+) -> tuple[str, str, str, str]:
+    """Upload payload binary to contributor's GitHub Release and open a lightweight (<5KB) pointer PR.
+
+    Returns (pr_url, branch_name, asset_url, asset_sha256).
+    """
     if "/" not in github_repo:
         raise ValueError(f"Invalid repository.github_repo '{github_repo}'; expected 'owner/repo'")
     upstream_owner, upstream_repo = github_repo.split("/", 1)
     branch_name = f"crowdlora/{submission_id}"
+    release_tag = f"sub-{submission_id}"
+    asset_filename: Literal["adapter_model.safetensors", "dataset.jsonl"] = (
+        "adapter_model.safetensors" if kind == "adapter" else "dataset.jsonl"
+    )
+    asset_path = stage_dir / asset_filename
+    asset_sha256 = compute_file_sha256(asset_path)
+    asset_size = asset_path.stat().st_size
 
     headers = {
         "Authorization": f"Bearer {token}",
@@ -239,7 +256,7 @@ def create_github_pr_via_api(
         with httpx.Client(
             base_url=api_base,
             headers=headers,
-            timeout=120.0,
+            timeout=180.0,
             transport=transport,
         ) as client:
             # 1. Identify authenticated GitHub user
@@ -264,7 +281,6 @@ def create_github_pr_via_api(
                 target_owner = str(fork_data.get("owner", {}).get("login") or my_login)
                 target_repo = str(fork_data.get("name") or upstream_repo)
 
-                # Wait briefly for newly forked repository ref to become queryable
                 for _ in range(15):
                     check_ref = client.get(
                         f"/repos/{target_owner}/{target_repo}/git/ref/heads/{default_branch}"
@@ -273,13 +289,54 @@ def create_github_pr_via_api(
                         break
                     time.sleep(2.0)
 
-                # Best-effort sync fork with upstream default branch
                 client.post(
                     f"/repos/{target_owner}/{target_repo}/merge-upstream",
                     json={"branch": default_branch},
                 )
 
-            # 4. Get base commit & base tree SHA
+            # 4. Upload payload binary to target_owner/target_repo GitHub Release (zero Git history bloat!)
+            rel_resp = client.post(
+                f"/repos/{target_owner}/{target_repo}/releases",
+                json={
+                    "tag_name": release_tag,
+                    "target_commitish": default_branch,
+                    "name": f"CrowdLoRA Submission {submission_id}",
+                    "body": f"Auto-uploaded payload for CrowdLoRA PR ({submission_id}). SHA-256: `{asset_sha256}`",
+                    "draft": False,
+                    "prerelease": True,
+                },
+            )
+            rel_resp.raise_for_status()
+            upload_tpl = str(rel_resp.json()["upload_url"])
+            upload_base = re.sub(r"\{.*\}$", "", upload_tpl)
+            upload_url = f"{upload_base}?name={asset_filename}"
+
+            asset_up_resp = client.post(
+                upload_url,
+                headers={
+                    "Authorization": f"Bearer {token}",
+                    "Accept": "application/vnd.github+json",
+                    "Content-Type": "application/octet-stream",
+                    "User-Agent": "CrowdLoRA/0.1",
+                },
+                content=asset_path.read_bytes(),
+            )
+            asset_up_resp.raise_for_status()
+            asset_url = str(asset_up_resp.json()["browser_download_url"])
+
+            manifest = ReleaseAssetManifest(
+                kind=kind,
+                submission_id=submission_id,
+                asset_filename=asset_filename,
+                asset_url=asset_url,
+                asset_sha256=asset_sha256,
+                asset_size_bytes=asset_size,
+                release_tag=release_tag,
+                config_hash=metadata.config_hash,
+                created_at=utc_now_iso(),
+            )
+
+            # 5. Get base commit & base tree SHA
             ref_resp = client.get(
                 f"/repos/{target_owner}/{target_repo}/git/ref/heads/{default_branch}"
             )
@@ -292,12 +349,23 @@ def create_github_pr_via_api(
             commit_resp.raise_for_status()
             base_tree_sha = str(commit_resp.json()["tree"]["sha"])
 
-            # 5. Upload each staged file as a Git blob
+            # 6. Commit ONLY lightweight JSON metadata + manifest.json pointer (<5KB total!) to Git
+            pointer_files: dict[str, bytes] = {
+                "manifest.json": json.dumps(
+                    manifest.model_dump(mode="json"), indent=2, ensure_ascii=False
+                ).encode("utf-8")
+            }
+            companion_names = (
+                ("adapter_config.json", "metadata.json")
+                if kind == "adapter"
+                else ("data_metadata.json",)
+            )
+            for fname in companion_names:
+                pointer_files[fname] = (stage_dir / fname).read_bytes()
+
             tree_entries: list[dict[str, str]] = []
-            for file_path in sorted(stage_dir.iterdir()):
-                if not file_path.is_file():
-                    continue
-                encoded = base64.b64encode(file_path.read_bytes()).decode("ascii")
+            for fname, payload_bytes in sorted(pointer_files.items()):
+                encoded = base64.b64encode(payload_bytes).decode("ascii")
                 blob_resp = client.post(
                     f"/repos/{target_owner}/{target_repo}/git/blobs",
                     json={"content": encoded, "encoding": "base64"},
@@ -306,14 +374,14 @@ def create_github_pr_via_api(
                 blob_sha = str(blob_resp.json()["sha"])
                 tree_entries.append(
                     {
-                        "path": f"{repo_subpath.strip('/')}/{file_path.name}",
+                        "path": f"{repo_subpath.strip('/')}/{fname}",
                         "mode": "100644",
                         "type": "blob",
                         "sha": blob_sha,
                     }
                 )
 
-            # 6. Create tree, commit, and branch ref
+            # 7. Create tree, commit, branch ref, and Pull Request
             tree_resp = client.post(
                 f"/repos/{target_owner}/{target_repo}/git/trees",
                 json={"base_tree": base_tree_sha, "tree": tree_entries},
@@ -324,7 +392,7 @@ def create_github_pr_via_api(
             new_commit_resp = client.post(
                 f"/repos/{target_owner}/{target_repo}/git/commits",
                 json={
-                    "message": f"submission({kind}): add {submission_id}",
+                    "message": f"submission({kind}): add pointer {submission_id}",
                     "tree": new_tree_sha,
                     "parents": [base_commit_sha],
                 },
@@ -338,7 +406,6 @@ def create_github_pr_via_api(
             )
             new_ref_resp.raise_for_status()
 
-            # 7. Open Pull Request against upstream repository
             pr_head = (
                 branch_name
                 if target_owner.lower() == upstream_owner.lower()
@@ -350,12 +417,12 @@ def create_github_pr_via_api(
                     "title": f"[CrowdLoRA] Submit {kind} {submission_id} ({metadata.sample_count} samples)",
                     "head": pr_head,
                     "base": default_branch,
-                    "body": _build_pr_body(kind, submission_id, metadata),
+                    "body": _build_pr_body(kind, submission_id, metadata, manifest),
                 },
             )
             pr_resp.raise_for_status()
             pr_url = str(pr_resp.json()["html_url"])
-            return pr_url, branch_name
+            return pr_url, branch_name, asset_url, asset_sha256
     except (httpx.HTTPError, KeyError, ValueError, OSError) as exc:
         safe_msg = _scrub_secret(str(exc), token)
         raise RuntimeError(f"GitHub PR submission failed: {safe_msg}") from None
@@ -375,7 +442,7 @@ def submit_artifact(
     interactive_gh_login: bool = True,
     http_transport: httpx.BaseTransport | None = None,
 ) -> SubmissionResult:
-    """Verify, require opt-in consent, bundle .zip, and open a GitHub PR."""
+    """Verify, require opt-in consent, bundle .zip, upload payload to Release, and open pointer PR."""
     if (adapter_dir is None) == (dataset_path is None):
         raise ValueError("Specify exactly one of adapter_dir or dataset_path")
 
@@ -404,6 +471,8 @@ def submit_artifact(
             assert dataset_path is not None
             metadata = stage_dataset_submission(dataset_path, config=config, stage_dir=stage_dir)
 
+        asset_name = "adapter_model.safetensors" if kind == "adapter" else "dataset.jsonl"
+        asset_sha256 = compute_file_sha256(stage_dir / asset_name)
         bundle_zip = _write_bundle_zip(stage_dir, bundle_dir / f"{submission_id}.zip")
 
         if dry_run:
@@ -412,6 +481,7 @@ def submit_artifact(
                 submission_id=submission_id,
                 repo_subpath=repo_subpath,
                 bundle_zip=bundle_zip,
+                asset_sha256=asset_sha256,
                 dry_run=True,
                 note="dry-run のためネットワーク送信をスキップし、検証済みZIPのみ作成しました。",
             )
@@ -426,6 +496,7 @@ def submit_artifact(
                 submission_id=submission_id,
                 repo_subpath=repo_subpath,
                 bundle_zip=bundle_zip,
+                asset_sha256=asset_sha256,
                 pr_url=None,
                 note=(
                     "GitHub 認証が未設定のため自動PR作成をスキップしました。"
@@ -434,7 +505,7 @@ def submit_artifact(
                 ),
             )
 
-        pr_url, branch_name = create_github_pr_via_api(
+        pr_url, branch_name, asset_url, uploaded_sha = create_github_pr_via_api(
             github_repo=config.repository.github_repo,
             repo_subpath=repo_subpath,
             stage_dir=stage_dir,
@@ -451,5 +522,7 @@ def submit_artifact(
             bundle_zip=bundle_zip,
             pr_url=pr_url,
             branch_name=branch_name,
-            note="GitHub Pull Request を作成しました。",
+            asset_url=asset_url,
+            asset_sha256=uploaded_sha,
+            note="Release アセットをアップロードし、軽量ポインタ PR を作成しました（Git履歴へのバイナリ追加 0B）。",
         )

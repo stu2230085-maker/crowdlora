@@ -1,4 +1,4 @@
-"""Maintainer-side verification, quality gate, weighting, and PEFT multi-method adapter merging."""
+"""Maintainer-side verification, pointer materialization, quality gate, parent-delta merging, and method comparison."""
 
 from __future__ import annotations
 
@@ -10,6 +10,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal
 
+import httpx
+
 from crowdlora.config import AppConfig
 from crowdlora.evaluate import (
     EvalMetrics,
@@ -17,6 +19,10 @@ from crowdlora.evaluate import (
     load_base_model_for_eval,
     load_eval_dataset,
     resolve_eval_path,
+)
+from crowdlora.rounds import (
+    merge_adapters_with_parent_delta,
+    resolve_parent_adapter,
 )
 from crowdlora.schema import DataSourceSummary, SubmissionMetadata, utc_now_iso
 from crowdlora.train import collect_library_versions
@@ -37,6 +43,8 @@ class MethodEvalResult:
     score_delta: float
     perplexity: float
     domain_scores: dict[str, float]
+    domain_regression_ok: bool = True
+    regressed_domains: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -47,21 +55,35 @@ class MergeReport:
     output_dir: Path | None = None
     total_samples: int = 0
     base_eval_score: float | None = None
+    parent_eval_score: float | None = None
     merged_eval_score: float | None = None
+    merge_origin: Literal["zero", "parent_delta"] = "zero"
     method_comparisons: list[MethodEvalResult] = field(default_factory=list)
 
 
 def calibrated_peft_weights(weights: list[float], method: MergeMethod) -> list[float]:
-    """Scale relative weights (sum=1.0) appropriately for each PEFT combination_type.
-
-    PEFT's `disjoint_merge` (used by `ties` and `dare_ties`) divides by the count of
-    sign-agreeing adapters (~K), whereas `linear`/`dare_linear` sums without dividing.
-    Scaling by K for `ties`/`dare_ties` keeps update magnitude properly calibrated!
-    """
+    """Scale relative weights (sum=1.0) appropriately for each PEFT combination_type."""
     if method in ("ties", "dare_ties"):
         k = float(len(weights))
         return [w * k for w in weights]
     return list(weights)
+
+
+def check_domain_regression(
+    candidate_domains: dict[str, float],
+    reference_domains: dict[str, float],
+    max_regression_pct: float,
+) -> tuple[bool, list[str]]:
+    """Return (is_ok, regressed_domain_names) against reference domain scores."""
+    regressed: list[str] = []
+    for lang, ref_score in sorted(reference_domains.items()):
+        if ref_score <= 0 or lang not in candidate_domains:
+            continue
+        cand_score = candidate_domains[lang]
+        drop_pct = ((ref_score - cand_score) / ref_score) * 100.0
+        if drop_pct > max_regression_pct:
+            regressed.append(f"{lang}(-{drop_pct:.2f}%)")
+    return len(regressed) == 0, regressed
 
 
 def compute_adapter_weights(
@@ -69,10 +91,7 @@ def compute_adapter_weights(
     baseline_eval_score: float | None = None,
     quality_gate: bool = True,
 ) -> tuple[list[VerifiedSubmission], list[float], list[tuple[Path, str]]]:
-    """Enforce quality gate (exclude adapters worse than base) and compute normalized weights.
-
-    Weight combines sqrt(sample_count) with eval_score and improvement over base model.
-    """
+    """Enforce quality gate (exclude adapters worse than baseline/parent) and compute normalized weights."""
     eligible: list[VerifiedSubmission] = []
     ref_baselines: list[float | None] = []
     gated_out: list[tuple[Path, str]] = []
@@ -98,7 +117,7 @@ def compute_adapter_weights(
                 gated_out.append(
                     (
                         sub.path,
-                        "Quality gate: missing base_eval_score reference (pass `--baseline-score` or `--re-evaluate`)",
+                        "Quality gate: missing baseline/parent eval reference (pass `--baseline-score` or `--re-evaluate`)",
                     )
                 )
                 continue
@@ -106,7 +125,7 @@ def compute_adapter_weights(
                 gated_out.append(
                     (
                         sub.path,
-                        f"Quality gate: eval_score ({sub.metadata.eval_score:.4f}) <= base ({ref_base:.4f})",
+                        f"Quality gate: eval_score ({sub.metadata.eval_score:.4f}) <= reference ({ref_base:.4f})",
                     )
                 )
                 continue
@@ -135,11 +154,15 @@ def compute_adapter_weights(
 
 
 def discover_candidate_dirs(submissions_root: Path) -> list[Path]:
-    """Find candidate adapter directories under submissions_root."""
+    """Find candidate adapter directories (local or pointer manifests) under submissions_root."""
     if not submissions_root.is_dir():
         raise FileNotFoundError(f"Submissions directory not found: {submissions_root}")
 
-    if (submissions_root / "metadata.json").is_file() or (submissions_root / "adapter_config.json").is_file():
+    if (
+        (submissions_root / "metadata.json").is_file()
+        or (submissions_root / "adapter_config.json").is_file()
+        or (submissions_root / "manifest.json").is_file()
+    ):
         return [submissions_root]
 
     adapters_subdir = submissions_root / "adapters"
@@ -157,9 +180,7 @@ def discover_candidate_dirs(submissions_root: Path) -> list[Path]:
     ]
 
 
-def _export_selected_adapter_and_metadata(
-    peft_model: object,
-    adapter_name: str,
+def _write_merged_metadata(
     output_dir: Path,
     config: AppConfig,
     expected_hash: str,
@@ -167,22 +188,6 @@ def _export_selected_adapter_and_metadata(
     weights: list[float],
     merged_metrics: EvalMetrics | None = None,
 ) -> SubmissionMetadata:
-    with tempfile.TemporaryDirectory() as tmp_str:
-        tmp_path = Path(tmp_str)
-        peft_model.save_pretrained(  # type: ignore[attr-defined]
-            str(tmp_path),
-            selected_adapters=[adapter_name],
-            safe_serialization=True,
-        )
-        exported_sub = tmp_path / adapter_name if (tmp_path / adapter_name).is_dir() else tmp_path
-
-        if output_dir.exists():
-            shutil.rmtree(output_dir)
-        output_dir.mkdir(parents=True, exist_ok=True)
-
-        for fname in ("adapter_model.safetensors", "adapter_config.json"):
-            shutil.copy2(exported_sub / fname, output_dir / fname)
-
     merged_cfg_path = output_dir / "adapter_config.json"
     merged_cfg = json.loads(merged_cfg_path.read_text(encoding="utf-8"))
     merged_cfg["base_model_name_or_path"] = config.base_model
@@ -248,6 +253,26 @@ def _export_selected_adapter_and_metadata(
     return merged_meta
 
 
+def _export_peft_adapter(
+    peft_model: object,
+    adapter_name: str,
+    output_dir: Path,
+) -> None:
+    with tempfile.TemporaryDirectory() as tmp_str:
+        tmp_path = Path(tmp_str)
+        peft_model.save_pretrained(  # type: ignore[attr-defined]
+            str(tmp_path),
+            selected_adapters=[adapter_name],
+            safe_serialization=True,
+        )
+        exported_sub = tmp_path / adapter_name if (tmp_path / adapter_name).is_dir() else tmp_path
+        if output_dir.exists():
+            shutil.rmtree(output_dir)
+        output_dir.mkdir(parents=True, exist_ok=True)
+        for fname in ("adapter_model.safetensors", "adapter_config.json"):
+            shutil.copy2(exported_sub / fname, output_dir / fname)
+
+
 def merge_submissions(
     config: AppConfig,
     candidate_dirs: list[Path],
@@ -261,19 +286,34 @@ def merge_submissions(
     eval_path: Path | None = None,
     allow_cpu: bool = False,
     comparison_report_path: Path | None = None,
+    cache_dir: Path | None = None,
+    http_transport: httpx.BaseTransport | None = None,
 ) -> MergeReport:
-    """Verify candidates, enforce quality gate, and merge (or compare merge methods) via PEFT."""
+    """Verify candidates (local or Release pointers), enforce quality gate, and merge via PEFT."""
     import torch
     from peft import PeftModel
     from transformers import AutoConfig, AutoModelForCausalLM
 
-    report = MergeReport(method=method, output_dir=output_dir)
+    merge_origin = config.round.merge_origin
+    report = MergeReport(method=method, output_dir=output_dir, merge_origin=merge_origin)
     verified: list[VerifiedSubmission] = []
     expected_hash = config.compute_hash()
 
+    parent_dir = (
+        resolve_parent_adapter(config, cache_dir=cache_dir, http_transport=http_transport)
+        if config.round.parent_adapter_url
+        else None
+    )
+
     for cand in candidate_dirs:
         try:
-            v = verify_submission_dir(cand, config=config, expected_config_hash=expected_hash)
+            v = verify_submission_dir(
+                cand,
+                config=config,
+                expected_config_hash=expected_hash,
+                cache_dir=cache_dir,
+                http_transport=http_transport,
+            )
             verified.append(v)
         except SubmissionVerificationError as exc:
             report.rejected.append((cand, str(exc)))
@@ -286,9 +326,14 @@ def merge_submissions(
     need_live_eval = re_evaluate or bool(compare_methods)
 
     if not need_live_eval:
+        effective_baseline = (
+            baseline_eval_score
+            if baseline_eval_score is not None
+            else config.round.parent_eval_score
+        )
         eligible, weights, gated_out = compute_adapter_weights(
             verified,
-            baseline_eval_score=baseline_eval_score,
+            baseline_eval_score=effective_baseline,
             quality_gate=quality_gate,
         )
         report.rejected.extend(gated_out)
@@ -297,39 +342,51 @@ def merge_submissions(
                 f"No valid submissions passed verification/quality gate (rejected: {len(report.rejected)})."
             )
 
-        # Lightweight skeleton merge (no 3.5GB base weight download required!)
-        model_cfg = AutoConfig.from_pretrained(config.base_model)
-        skeleton_model = AutoModelForCausalLM.from_config(model_cfg, dtype=torch.float32)
+        if merge_origin == "parent_delta" and parent_dir is not None:
+            if output_dir.exists():
+                shutil.rmtree(output_dir)
+            merge_adapters_with_parent_delta(
+                parent_dir=parent_dir,
+                candidate_dirs=[sub.adapter_dir for sub in eligible],
+                weights=weights,
+                output_dir=output_dir,
+                config=config,
+                method=method,
+                density=density,
+            )
+        else:
+            # Lightweight skeleton merge (no 3.5GB base weight download required!)
+            model_cfg = AutoConfig.from_pretrained(config.base_model)
+            skeleton_model = AutoModelForCausalLM.from_config(model_cfg, dtype=torch.float32)
 
-        adapter_names: list[str] = []
-        peft_model = PeftModel.from_pretrained(
-            skeleton_model,
-            str(eligible[0].path),
-            adapter_name="cand_0",
-            is_trainable=False,
-        )
-        adapter_names.append("cand_0")
-        for idx, sub in enumerate(eligible[1:], start=1):
-            name = f"cand_{idx}"
-            peft_model.load_adapter(str(sub.path), adapter_name=name, is_trainable=False)
-            adapter_names.append(name)
+            adapter_names: list[str] = []
+            peft_model = PeftModel.from_pretrained(
+                skeleton_model,
+                str(eligible[0].adapter_dir),
+                adapter_name="cand_0",
+                is_trainable=False,
+            )
+            adapter_names.append("cand_0")
+            for idx, sub in enumerate(eligible[1:], start=1):
+                name = f"cand_{idx}"
+                peft_model.load_adapter(str(sub.adapter_dir), adapter_name=name, is_trainable=False)
+                adapter_names.append(name)
 
-        merge_kwargs: dict[str, object] = {}
-        if method in ("ties", "dare_ties", "dare_linear"):
-            merge_kwargs["density"] = density
+            merge_kwargs: dict[str, object] = {}
+            if method in ("ties", "dare_ties", "dare_linear"):
+                merge_kwargs["density"] = density
 
-        torch.manual_seed(config.training.seed)
-        peft_model.add_weighted_adapter(
-            adapters=adapter_names,
-            weights=calibrated_peft_weights(weights, method),
-            adapter_name="merged",
-            combination_type=method,
-            **merge_kwargs,
-        )
+            torch.manual_seed(config.training.seed)
+            peft_model.add_weighted_adapter(
+                adapters=adapter_names,
+                weights=calibrated_peft_weights(weights, method),
+                adapter_name="merged",
+                combination_type=method,
+                **merge_kwargs,
+            )
+            _export_peft_adapter(peft_model, "merged", output_dir)
 
-        merged_meta = _export_selected_adapter_and_metadata(
-            peft_model=peft_model,
-            adapter_name="merged",
+        merged_meta = _write_merged_metadata(
             output_dir=output_dir,
             config=config,
             expected_hash=expected_hash,
@@ -349,12 +406,14 @@ def merge_submissions(
 
     peft_model = PeftModel.from_pretrained(
         base_model,
-        str(verified[0].path),
+        str(verified[0].adapter_dir),
         adapter_name="raw_0",
         is_trainable=False,
     )
     for idx, sub in enumerate(verified[1:], start=1):
-        peft_model.load_adapter(str(sub.path), adapter_name=f"raw_{idx}", is_trainable=False)
+        peft_model.load_adapter(str(sub.adapter_dir), adapter_name=f"raw_{idx}", is_trainable=False)
+    if parent_dir is not None:
+        peft_model.load_adapter(str(parent_dir), adapter_name="parent_ref", is_trainable=False)
     peft_model.eval()
 
     with peft_model.disable_adapter():
@@ -368,6 +427,24 @@ def merge_submissions(
         )
     live_base_score = base_metrics.eval_score
     report.base_eval_score = live_base_score
+
+    ref_score = live_base_score
+    ref_domains = dict(base_metrics.domain_scores)
+
+    if parent_dir is not None:
+        peft_model.set_adapter("parent_ref")
+        parent_metrics = evaluate_loaded_model(
+            model=peft_model,  # type: ignore[arg-type]
+            tokenizer=tokenizer,
+            records=eval_records,
+            eval_set_sha256=eval_sha,
+            max_seq_length=config.evaluation.max_seq_length,
+            batch_size=config.evaluation.batch_size,
+        )
+        report.parent_eval_score = parent_metrics.eval_score
+        if parent_metrics.eval_score >= ref_score:
+            ref_score = parent_metrics.eval_score
+            ref_domains = dict(parent_metrics.domain_scores)
 
     # Evaluate each candidate freshly so spoofed metadata scores cannot bypass the quality gate
     refreshed: list[VerifiedSubmission] = []
@@ -384,8 +461,8 @@ def merge_submissions(
             max_seq_length=config.evaluation.max_seq_length,
             batch_size=config.evaluation.batch_size,
         )
-        cand_m.base_eval_score = live_base_score
-        cand_m.score_delta = round(cand_m.eval_score - live_base_score, 6)
+        cand_m.base_eval_score = ref_score
+        cand_m.score_delta = round(cand_m.eval_score - ref_score, 6)
         new_meta = sub.metadata.model_copy(
             update={
                 "eval_score": cand_m.eval_score,
@@ -393,18 +470,24 @@ def merge_submissions(
             }
         )
         refreshed.append(
-            VerifiedSubmission(path=sub.path, metadata=new_meta, tensor_count=sub.tensor_count)
+            VerifiedSubmission(
+                path=sub.path,
+                metadata=new_meta,
+                tensor_count=sub.tensor_count,
+                resolved_path=sub.resolved_path,
+                manifest=sub.manifest,
+            )
         )
 
     eligible, weights, gated_out = compute_adapter_weights(
         refreshed,
-        baseline_eval_score=live_base_score,
+        baseline_eval_score=ref_score,
         quality_gate=quality_gate,
     )
     report.rejected.extend(gated_out)
     if not eligible:
         raise ValueError(
-            f"No valid submissions passed quality gate against base score {live_base_score:.4f} "
+            f"No valid submissions passed quality gate against reference score {ref_score:.4f} "
             f"(rejected: {len(report.rejected)})."
         )
 
@@ -415,53 +498,93 @@ def merge_submissions(
 
     best_method: MergeMethod = methods_to_run[0]
     best_metrics: EvalMetrics | None = None
+    best_regression_ok = False
 
-    for m in methods_to_run:
-        merged_name = f"merged_{m}"
-        m_kwargs: dict[str, object] = {}
-        if m in ("ties", "dare_ties", "dare_linear"):
-            m_kwargs["density"] = density
+    with tempfile.TemporaryDirectory() as delta_tmp_str:
+        delta_tmp = Path(delta_tmp_str)
+        delta_dirs_by_method: dict[MergeMethod, Path] = {}
 
-        torch.manual_seed(config.training.seed)
-        peft_model.add_weighted_adapter(
-            adapters=eligible_names,
-            weights=calibrated_peft_weights(weights, m),
-            adapter_name=merged_name,
-            combination_type=m,
-            **m_kwargs,
-        )
-        peft_model.set_adapter(merged_name)
-        m_metrics = evaluate_loaded_model(
-            model=peft_model,  # type: ignore[arg-type]
-            tokenizer=tokenizer,
-            records=eval_records,
-            eval_set_sha256=eval_sha,
-            max_seq_length=config.evaluation.max_seq_length,
-            batch_size=config.evaluation.batch_size,
-        )
-        m_metrics.base_eval_score = live_base_score
-        m_metrics.score_delta = round(m_metrics.eval_score - live_base_score, 6)
+        for m in methods_to_run:
+            merged_name = f"merged_{m}"
+            if merge_origin == "parent_delta" and parent_dir is not None:
+                m_out = delta_tmp / m
+                merge_adapters_with_parent_delta(
+                    parent_dir=parent_dir,
+                    candidate_dirs=[sub.adapter_dir for sub in eligible],
+                    weights=weights,
+                    output_dir=m_out,
+                    config=config,
+                    method=m,
+                    density=density,
+                )
+                delta_dirs_by_method[m] = m_out
+                peft_model.load_adapter(str(m_out), adapter_name=merged_name, is_trainable=False)
+            else:
+                m_kwargs: dict[str, object] = {}
+                if m in ("ties", "dare_ties", "dare_linear"):
+                    m_kwargs["density"] = density
+                torch.manual_seed(config.training.seed)
+                peft_model.add_weighted_adapter(
+                    adapters=eligible_names,
+                    weights=calibrated_peft_weights(weights, m),
+                    adapter_name=merged_name,
+                    combination_type=m,
+                    **m_kwargs,
+                )
 
-        report.method_comparisons.append(
-            MethodEvalResult(
-                method=m,
-                eval_score=m_metrics.eval_score,
-                score_delta=m_metrics.score_delta,
-                perplexity=m_metrics.perplexity,
-                domain_scores=dict(m_metrics.domain_scores),
+            peft_model.set_adapter(merged_name)
+            m_metrics = evaluate_loaded_model(
+                model=peft_model,  # type: ignore[arg-type]
+                tokenizer=tokenizer,
+                records=eval_records,
+                eval_set_sha256=eval_sha,
+                max_seq_length=config.evaluation.max_seq_length,
+                batch_size=config.evaluation.batch_size,
             )
-        )
-        if best_metrics is None or m_metrics.eval_score > best_metrics.eval_score:
-            best_metrics = m_metrics
-            best_method = m
+            m_metrics.base_eval_score = ref_score
+            m_metrics.score_delta = round(m_metrics.eval_score - ref_score, 6)
 
-    assert best_metrics is not None
-    report.method = best_method
-    report.merged_eval_score = best_metrics.eval_score
+            reg_ok, reg_domains = check_domain_regression(
+                m_metrics.domain_scores,
+                ref_domains,
+                max_regression_pct=config.round.max_domain_regression_pct,
+            )
 
-    merged_meta = _export_selected_adapter_and_metadata(
-        peft_model=peft_model,
-        adapter_name=f"merged_{best_method}",
+            report.method_comparisons.append(
+                MethodEvalResult(
+                    method=m,
+                    eval_score=m_metrics.eval_score,
+                    score_delta=m_metrics.score_delta,
+                    perplexity=m_metrics.perplexity,
+                    domain_scores=dict(m_metrics.domain_scores),
+                    domain_regression_ok=reg_ok,
+                    regressed_domains=reg_domains,
+                )
+            )
+
+            # Prefer non-regressing methods first, then highest overall eval_score
+            is_better = (
+                best_metrics is None
+                or (reg_ok and not best_regression_ok)
+                or (reg_ok == best_regression_ok and m_metrics.eval_score > best_metrics.eval_score)
+            )
+            if is_better:
+                best_metrics = m_metrics
+                best_method = m
+                best_regression_ok = reg_ok
+
+        assert best_metrics is not None
+        report.method = best_method
+        report.merged_eval_score = best_metrics.eval_score
+
+        if merge_origin == "parent_delta" and best_method in delta_dirs_by_method:
+            if output_dir.exists():
+                shutil.rmtree(output_dir)
+            shutil.copytree(delta_dirs_by_method[best_method], output_dir)
+        else:
+            _export_peft_adapter(peft_model, f"merged_{best_method}", output_dir)
+
+    merged_meta = _write_merged_metadata(
         output_dir=output_dir,
         config=config,
         expected_hash=expected_hash,
@@ -476,9 +599,12 @@ def merge_submissions(
     if comparison_report_path is not None:
         comparison_report_path.parent.mkdir(parents=True, exist_ok=True)
         comparison_payload = {
+            "round_id": config.round.id,
+            "merge_origin": merge_origin,
             "base_model": config.base_model,
             "config_hash": expected_hash,
             "base_eval_score": live_base_score,
+            "parent_eval_score": report.parent_eval_score,
             "selected_best_method": best_method,
             "merged_eval_score": best_metrics.eval_score,
             "accepted_candidates": [
@@ -499,6 +625,8 @@ def merge_submissions(
                     "score_delta": res.score_delta,
                     "perplexity": res.perplexity,
                     "domain_scores": res.domain_scores,
+                    "domain_regression_ok": res.domain_regression_ok,
+                    "regressed_domains": res.regressed_domains,
                 }
                 for res in report.method_comparisons
             ],

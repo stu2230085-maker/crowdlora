@@ -160,7 +160,7 @@ def run_training(
     model = AutoModelForCausalLM.from_pretrained(config.base_model, **model_kwargs)
     model.config.use_cache = False
 
-    peft_config = LoraConfig(
+    peft_config: LoraConfig | None = LoraConfig(
         r=config.lora.r,
         lora_alpha=config.lora.lora_alpha,
         lora_dropout=config.lora.lora_dropout,
@@ -168,6 +168,20 @@ def run_training(
         task_type=config.lora.task_type,
         target_modules=list(config.lora.target_modules),
     )
+
+    if config.round.parent_adapter_url:
+        import tempfile
+
+        from peft import PeftModel
+
+        from crowdlora.rounds import prepare_warm_start_adapter, resolve_parent_adapter
+
+        parent_dir = resolve_parent_adapter(config)
+        if parent_dir is not None:
+            with tempfile.TemporaryDirectory() as ws_tmp:
+                warm_dir = prepare_warm_start_adapter(parent_dir, config=config, dest_dir=Path(ws_tmp))
+                model = PeftModel.from_pretrained(model, str(warm_dir), is_trainable=True)
+            peft_config = None
 
     hf_dataset = Dataset.from_list(
         [{"messages": [m.model_dump(mode="json") for m in rec.messages]} for rec in records]

@@ -96,3 +96,21 @@ class SubmissionMetadata(BaseModel):
     licenses: list[str] = Field(min_length=1)
     collection_seed: int | None = None
     created_at: str = Field(default_factory=utc_now_iso)
+
+
+class ReleaseAssetManifest(BaseModel):
+    """Lightweight pointer committed to Git PRs; binary weights live in GitHub Releases."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    schema_version: int = 1
+    kind: Literal["adapter", "dataset"]
+    submission_id: str = Field(min_length=1)
+    asset_filename: Literal["adapter_model.safetensors", "dataset.jsonl"]
+    asset_url: str = Field(min_length=16)
+    asset_sha256: str = Field(pattern=r"^sha256:[0-9a-f]{64}$")
+    asset_size_bytes: int = Field(gt=0)
+    release_tag: str = Field(min_length=1)
+    config_hash: str = Field(min_length=8)
+    created_at: str = Field(default_factory=utc_now_iso)
+

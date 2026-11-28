@@ -107,18 +107,22 @@ def render_consent_disclosure(
 
     if mode == "train":
         upload_desc = (
-            f"  - 送信先: GitHub 公開リポジトリ `https://github.com/{config.repository.github_repo}` への Pull Request\n"
+            f"  - 送信先: GitHub 公開リポジトリ `https://github.com/{config.repository.github_repo}` への軽量ポインタ Pull Request\n"
+            "  - 重みファイルの配置先: 参加者フォーク上の GitHub Release アセット（Git履歴肥大化ゼロ・公開無料枠）\n"
             "  - 送信するファイル（アダプター提出・safetensors限定）:\n"
-            "      1) `adapter_model.safetensors`（学習済みLoRA重みのみ・pickle禁止）\n"
-            "      2) `adapter_config.json`（LoRA構造設定）\n"
-            "      3) `metadata.json`（config_hash、サンプル数、評価スコア、ライブラリバージョン、収集元とライセンス、作成日時）"
+            "      1) `adapter_model.safetensors`（学習済みLoRA重みのみ・pickle禁止 → Release アセットへ保存）\n"
+            "      2) `manifest.json`（Release URL・SHA-256・サイズ → PRへ記載）\n"
+            "      3) `adapter_config.json`（LoRA構造設定 → PRへ記載）\n"
+            "      4) `metadata.json`（config_hash、サンプル数、評価スコア、ライブラリバージョン、収集元とライセンス、作成日時 → PRへ記載）"
         )
     else:
         upload_desc = (
-            f"  - 送信先: GitHub 公開リポジトリ `https://github.com/{config.repository.github_repo}` への Pull Request\n"
+            f"  - 送信先: GitHub 公開リポジトリ `https://github.com/{config.repository.github_repo}` への軽量ポインタ Pull Request\n"
+            "  - データ本体の配置先: 参加者フォーク上の GitHub Release アセット（Git履歴肥大化ゼロ）\n"
             "  - 送信するファイル（GPUなし環境・洗浄済み公開データのみ提出）:\n"
-            "      1) `dataset.jsonl`（公開収集元から取得し、PII・シークレット除去済みの学習用データ）\n"
-            "      2) `data_metadata.json`（config_hash、サンプル数、ライブラリバージョン、収集元とライセンス、作成日時）"
+            "      1) `dataset.jsonl`（公開収集元から取得し、PII・シークレット除去済みの学習用データ → Release アセットへ保存）\n"
+            "      2) `manifest.json`（Release URL・SHA-256・サイズ → PRへ記載）\n"
+            "      3) `data_metadata.json`（config_hash、サンプル数、ライブラリバージョン、収集元とライセンス、作成日時 → PRへ記載）"
         )
 
     body = (

@@ -1,4 +1,4 @@
-"""Strict verification of submitted adapters and dataset-only submissions."""
+"""Strict verification of submitted adapters (direct or GitHub Release pointer) and dataset submissions."""
 
 from __future__ import annotations
 
@@ -7,12 +7,18 @@ import struct
 from dataclasses import dataclass
 from pathlib import Path
 
+import httpx
 from pydantic import ValidationError
 from safetensors import SafetensorError, safe_open
 
 from crowdlora.clean import detect_pii, has_secret_token
 from crowdlora.config import AppConfig
-from crowdlora.schema import DatasetRecord, SubmissionMetadata
+from crowdlora.remote import (
+    is_pointer_submission_dir,
+    materialize_pointer_submission,
+    validate_github_release_url,
+)
+from crowdlora.schema import DatasetRecord, ReleaseAssetManifest, SubmissionMetadata
 
 FORBIDDEN_EXTENSIONS = {
     ".bin",
@@ -54,6 +60,19 @@ REQUIRED_ADAPTER_FILENAMES = {
     "metadata.json",
 }
 
+ALLOWED_ADAPTER_POINTER_FILENAMES = {
+    "manifest.json",
+    "adapter_config.json",
+    "metadata.json",
+    "README.md",
+}
+
+REQUIRED_ADAPTER_POINTER_FILENAMES = {
+    "manifest.json",
+    "adapter_config.json",
+    "metadata.json",
+}
+
 ALLOWED_DATASET_FILENAMES = {
     "dataset.jsonl",
     "data_metadata.json",
@@ -65,11 +84,22 @@ REQUIRED_DATASET_FILENAMES = {
     "data_metadata.json",
 }
 
-# Keep legacy alias for backwards compatibility
+ALLOWED_DATASET_POINTER_FILENAMES = {
+    "manifest.json",
+    "data_metadata.json",
+    "README.md",
+}
+
+REQUIRED_DATASET_POINTER_FILENAMES = {
+    "manifest.json",
+    "data_metadata.json",
+}
+
+# Keep legacy aliases for backwards compatibility
 ALLOWED_FILENAMES = ALLOWED_ADAPTER_FILENAMES
 REQUIRED_FILENAMES = REQUIRED_ADAPTER_FILENAMES
 
-MAX_ADAPTER_BYTES = 95 * 1024 * 1024  # Safely below GitHub's 100MB hard limit
+MAX_ADAPTER_BYTES = 95 * 1024 * 1024
 MAX_DATASET_BYTES = 25 * 1024 * 1024
 
 # Magic headers for Python pickle protocols and ZIP archives (used by torch.save)
@@ -93,6 +123,13 @@ class VerifiedSubmission:
     path: Path
     metadata: SubmissionMetadata
     tensor_count: int
+    resolved_path: Path | None = None
+    manifest: ReleaseAssetManifest | None = None
+
+    @property
+    def adapter_dir(self) -> Path:
+        """Directory containing materialized adapter_model.safetensors & adapter_config.json."""
+        return self.resolved_path or self.path
 
 
 @dataclass
@@ -100,6 +137,8 @@ class VerifiedDatasetSubmission:
     path: Path
     metadata: SubmissionMetadata
     record_count: int
+    resolved_path: Path | None = None
+    manifest: ReleaseAssetManifest | None = None
 
 
 def _check_not_disguised_pickle(file_path: Path) -> None:
@@ -122,7 +161,6 @@ def _check_bf16_finite_without_torch(st_path: Path, data_start: int, offsets: li
     with st_path.open("rb") as f:
         f.seek(data_start + start_off)
         raw = f.read(byte_len)
-    # In IEEE bfloat16, exponent bits (0x7F80) all 1s represent Inf or NaN
     for (u16,) in struct.iter_unpack("<H", raw):
         if (u16 & 0x7F80) == 0x7F80:
             raise SubmissionVerificationError(
@@ -138,7 +176,6 @@ def _inspect_safetensors_file(st_path: Path) -> int:
             f"adapter_model.safetensors exceeds max allowed size ({MAX_ADAPTER_BYTES // (1024 * 1024)} MB)"
         )
 
-    # Prefer PyTorch backend if installed (native BF16/FP16/FP32 support)
     try:
         import torch
 
@@ -166,7 +203,6 @@ def _inspect_safetensors_file(st_path: Path) -> int:
                     tensor_count += 1
             return tensor_count
 
-        # Lightweight pure-safetensors + header inspection fallback (works without PyTorch!)
         with st_path.open("rb") as raw_f:
             header_len = struct.unpack("<Q", raw_f.read(8))[0]
             header = json.loads(raw_f.read(header_len).decode("utf-8"))
@@ -239,6 +275,7 @@ def _validate_metadata_file(
     meta_path: Path,
     config: AppConfig,
     expected_config_hash: str | None = None,
+    check_config_hash: bool = True,
 ) -> SubmissionMetadata:
     try:
         raw_meta = json.loads(meta_path.read_text(encoding="utf-8"))
@@ -246,11 +283,12 @@ def _validate_metadata_file(
     except (json.JSONDecodeError, ValidationError) as exc:
         raise SubmissionVerificationError(f"Invalid {meta_path.name}: {exc}") from exc
 
-    target_hash = expected_config_hash or config.compute_hash()
-    if metadata.config_hash != target_hash:
-        raise SubmissionVerificationError(
-            f"config_hash mismatch: submission has '{metadata.config_hash}', expected '{target_hash}'"
-        )
+    if check_config_hash:
+        target_hash = expected_config_hash or config.compute_hash()
+        if metadata.config_hash != target_hash:
+            raise SubmissionVerificationError(
+                f"config_hash mismatch: submission has '{metadata.config_hash}', expected '{target_hash}'"
+            )
 
     if metadata.base_model != config.base_model:
         raise SubmissionVerificationError(
@@ -265,23 +303,87 @@ def _validate_metadata_file(
     return metadata
 
 
+def _validate_manifest_file(
+    manifest_path: Path,
+    expected_kind: str,
+    config: AppConfig,
+    expected_config_hash: str | None = None,
+    expected_owner: str | None = None,
+) -> ReleaseAssetManifest:
+    try:
+        raw = json.loads(manifest_path.read_text(encoding="utf-8"))
+        manifest = ReleaseAssetManifest.model_validate(raw)
+    except (json.JSONDecodeError, ValidationError) as exc:
+        raise SubmissionVerificationError(f"Invalid manifest.json: {exc}") from exc
+
+    if manifest.kind != expected_kind:
+        raise SubmissionVerificationError(
+            f"manifest.json kind mismatch: expected '{expected_kind}', got '{manifest.kind}'"
+        )
+
+    target_hash = expected_config_hash or config.compute_hash()
+    if manifest.config_hash != target_hash:
+        raise SubmissionVerificationError(
+            f"manifest.json config_hash mismatch: '{manifest.config_hash}' != '{target_hash}'"
+        )
+
+    try:
+        validate_github_release_url(manifest.asset_url, expected_owner=expected_owner)
+    except ValueError as exc:
+        raise SubmissionVerificationError(str(exc)) from exc
+
+    return manifest
+
+
 def verify_submission_dir(
     submission_dir: Path,
     config: AppConfig,
     expected_config_hash: str | None = None,
     allow_merged_alpha: bool = False,
+    check_config_hash: bool = True,
+    cache_dir: Path | None = None,
+    expected_owner: str | None = None,
+    http_transport: httpx.BaseTransport | None = None,
 ) -> VerifiedSubmission:
-    """Validate security, safetensors format, metadata schema, and config_hash compatibility."""
+    """Validate an adapter directory (either direct local files or zero-bloat Release pointer)."""
     sub_dir = Path(submission_dir)
-    _scan_directory_files(sub_dir, ALLOWED_ADAPTER_FILENAMES, REQUIRED_ADAPTER_FILENAMES)
+    manifest: ReleaseAssetManifest | None = None
+    work_dir = sub_dir
+
+    if is_pointer_submission_dir(sub_dir):
+        _scan_directory_files(
+            sub_dir,
+            ALLOWED_ADAPTER_POINTER_FILENAMES,
+            REQUIRED_ADAPTER_POINTER_FILENAMES,
+        )
+        _validate_manifest_file(
+            sub_dir / "manifest.json",
+            expected_kind="adapter",
+            config=config,
+            expected_config_hash=expected_config_hash,
+            expected_owner=expected_owner,
+        )
+        try:
+            work_dir, manifest = materialize_pointer_submission(
+                submission_dir=sub_dir,
+                max_bytes=MAX_ADAPTER_BYTES,
+                cache_dir=cache_dir,
+                expected_owner=expected_owner,
+                transport=http_transport,
+            )
+        except (ValueError, httpx.HTTPError, OSError) as exc:
+            raise SubmissionVerificationError(f"Failed to materialize Release asset: {exc}") from exc
+    else:
+        _scan_directory_files(sub_dir, ALLOWED_ADAPTER_FILENAMES, REQUIRED_ADAPTER_FILENAMES)
+
     metadata = _validate_metadata_file(
-        sub_dir / "metadata.json",
+        work_dir / "metadata.json",
         config=config,
         expected_config_hash=expected_config_hash,
+        check_config_hash=check_config_hash,
     )
 
-    # Verify adapter_config.json matches config.yaml LoRA parameters
-    adapter_cfg_path = sub_dir / "adapter_config.json"
+    adapter_cfg_path = work_dir / "adapter_config.json"
     try:
         adapter_cfg = json.loads(adapter_cfg_path.read_text(encoding="utf-8"))
     except json.JSONDecodeError as exc:
@@ -307,25 +409,62 @@ def verify_submission_dir(
             f"target_modules mismatch: adapter has {sorted(sub_targets)}, expected {sorted(cfg_targets)}"
         )
 
-    tensor_count = _inspect_safetensors_file(sub_dir / "adapter_model.safetensors")
-    return VerifiedSubmission(path=sub_dir, metadata=metadata, tensor_count=tensor_count)
+    tensor_count = _inspect_safetensors_file(work_dir / "adapter_model.safetensors")
+    return VerifiedSubmission(
+        path=sub_dir,
+        metadata=metadata,
+        tensor_count=tensor_count,
+        resolved_path=work_dir,
+        manifest=manifest,
+    )
 
 
 def verify_dataset_submission_dir(
     submission_dir: Path,
     config: AppConfig,
     expected_config_hash: str | None = None,
+    cache_dir: Path | None = None,
+    expected_owner: str | None = None,
+    http_transport: httpx.BaseTransport | None = None,
 ) -> VerifiedDatasetSubmission:
-    """Validate a CPU-only dataset submission (strict schema, license, zero PII/secrets)."""
+    """Validate a CPU-only dataset submission (direct or Release pointer; zero PII/secrets)."""
     sub_dir = Path(submission_dir)
-    _scan_directory_files(sub_dir, ALLOWED_DATASET_FILENAMES, REQUIRED_DATASET_FILENAMES)
+    manifest: ReleaseAssetManifest | None = None
+    work_dir = sub_dir
+
+    if is_pointer_submission_dir(sub_dir):
+        _scan_directory_files(
+            sub_dir,
+            ALLOWED_DATASET_POINTER_FILENAMES,
+            REQUIRED_DATASET_POINTER_FILENAMES,
+        )
+        _validate_manifest_file(
+            sub_dir / "manifest.json",
+            expected_kind="dataset",
+            config=config,
+            expected_config_hash=expected_config_hash,
+            expected_owner=expected_owner,
+        )
+        try:
+            work_dir, manifest = materialize_pointer_submission(
+                submission_dir=sub_dir,
+                max_bytes=MAX_DATASET_BYTES,
+                cache_dir=cache_dir,
+                expected_owner=expected_owner,
+                transport=http_transport,
+            )
+        except (ValueError, httpx.HTTPError, OSError) as exc:
+            raise SubmissionVerificationError(f"Failed to materialize Release dataset: {exc}") from exc
+    else:
+        _scan_directory_files(sub_dir, ALLOWED_DATASET_FILENAMES, REQUIRED_DATASET_FILENAMES)
+
     metadata = _validate_metadata_file(
-        sub_dir / "data_metadata.json",
+        work_dir / "data_metadata.json",
         config=config,
         expected_config_hash=expected_config_hash,
     )
 
-    jsonl_path = sub_dir / "dataset.jsonl"
+    jsonl_path = work_dir / "dataset.jsonl"
     if jsonl_path.stat().st_size > MAX_DATASET_BYTES:
         raise SubmissionVerificationError(
             f"dataset.jsonl exceeds max allowed size ({MAX_DATASET_BYTES // (1024 * 1024)} MB)"
@@ -368,4 +507,10 @@ def verify_dataset_submission_dir(
             f"sample_count mismatch: data_metadata.json says {metadata.sample_count}, dataset.jsonl has {record_count}"
         )
 
-    return VerifiedDatasetSubmission(path=sub_dir, metadata=metadata, record_count=record_count)
+    return VerifiedDatasetSubmission(
+        path=sub_dir,
+        metadata=metadata,
+        record_count=record_count,
+        resolved_path=work_dir,
+        manifest=manifest,
+    )

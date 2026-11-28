@@ -27,8 +27,9 @@ from crowdlora.merge import (
     discover_candidate_dirs,
     merge_submissions,
 )
+from crowdlora.rounds import fetch_open_submission_prs, publish_round_release
 from crowdlora.runner import run_participant_pipeline
-from crowdlora.submit import submit_artifact
+from crowdlora.submit import resolve_github_token, submit_artifact
 from crowdlora.train import run_training
 from crowdlora.verify import (
     SubmissionVerificationError,
@@ -322,7 +323,7 @@ def consent(
 def verify(
     submission_dir: Annotated[
         Path,
-        typer.Argument(help="Adapter or dataset submission directory to validate"),
+        typer.Argument(help="Adapter or dataset submission directory (direct or Release pointer) to validate"),
     ],
     config_path: Annotated[
         Path,
@@ -332,24 +333,39 @@ def verify(
         bool,
         typer.Option("--merged", help="Allow normalized PEFT merged lora_alpha=r scaling"),
     ] = False,
+    expected_owner: Annotated[
+        str | None,
+        typer.Option("--expected-owner", help="Require pointer manifest asset_url to belong to this GitHub user"),
+    ] = None,
 ) -> None:
-    """提出物ディレクトリを検証する(アダプターsafetensors限定・データのみ提出のPII/スキーマ・config_hash一致)。"""
+    """提出物ディレクトリを検証する(ReleaseポインタSHA-256照合、safetensors限定、PII/スキーマ、config_hash一致)。"""
     cfg = load_config(config_path)
     is_dataset_dir = (submission_dir / "dataset.jsonl").is_file() or (
         submission_dir / "data_metadata.json"
     ).is_file()
     try:
         if is_dataset_dir:
-            ds_res = verify_dataset_submission_dir(submission_dir, config=cfg)
+            ds_res = verify_dataset_submission_dir(
+                submission_dir,
+                config=cfg,
+                expected_owner=expected_owner,
+            )
+            mode_tag = "pointer->release" if ds_res.manifest else "direct"
             console.print(
-                f"[bold green]ACCEPTED (dataset):[/bold green] {ds_res.path} "
+                f"[bold green]ACCEPTED (dataset/{mode_tag}):[/bold green] {ds_res.path} "
                 f"(records={ds_res.record_count}, licenses={ds_res.metadata.licenses})"
             )
         else:
-            res = verify_submission_dir(submission_dir, config=cfg, allow_merged_alpha=merged)
+            res = verify_submission_dir(
+                submission_dir,
+                config=cfg,
+                allow_merged_alpha=merged,
+                expected_owner=expected_owner,
+            )
+            mode_tag = "pointer->release" if res.manifest else "direct"
             score_str = f"{res.metadata.eval_score:.4f}" if res.metadata.eval_score is not None else "N/A"
             console.print(
-                f"[bold green]ACCEPTED (adapter):[/bold green] {res.path} "
+                f"[bold green]ACCEPTED (adapter/{mode_tag}):[/bold green] {res.path} "
                 f"(tensors={res.tensor_count}, samples={res.metadata.sample_count}, "
                 f"eval_score={score_str}, licenses={res.metadata.licenses})"
             )
@@ -512,22 +528,33 @@ def merge(
     console.print(cand_table)
 
     if report.method_comparisons:
+        ref_label = (
+            f"Parent Score: {report.parent_eval_score:.4f}"
+            if report.parent_eval_score is not None
+            else f"Base Score: {report.base_eval_score:.4f}"
+        )
         cmp_table = Table(
-            title=f"Merge Method Comparison (Base Score: {report.base_eval_score:.4f}, density={density})"
+            title=f"Merge Method Comparison ({ref_label}, origin={report.merge_origin}, density={density})"
         )
         cmp_table.add_column("Method", style="cyan")
         cmp_table.add_column("Eval Score", justify="right")
-        cmp_table.add_column("Delta vs Base", justify="right")
+        cmp_table.add_column("Delta", justify="right")
         cmp_table.add_column("Perplexity", justify="right")
         cmp_table.add_column("C++", justify="right")
         cmp_table.add_column("Python", justify="right")
         cmp_table.add_column("JA", justify="right")
+        cmp_table.add_column("Guard")
         cmp_table.add_column("Selected")
 
         for item in sorted(report.method_comparisons, key=lambda x: x.eval_score, reverse=True):
             is_winner = item.method == report.method
             win_badge = "[bold green]★ BEST[/bold green]" if is_winner else ""
             delta_color = "green" if item.score_delta > 0 else "red"
+            guard_text = (
+                "[green]OK[/green]"
+                if item.domain_regression_ok
+                else f"[yellow]WARN: {', '.join(item.regressed_domains)}[/yellow]"
+            )
             cmp_table.add_row(
                 item.method,
                 f"{item.eval_score:.4f}",
@@ -536,6 +563,7 @@ def merge(
                 f"{item.domain_scores.get('cpp', 0.0):.4f}",
                 f"{item.domain_scores.get('python', 0.0):.4f}",
                 f"{item.domain_scores.get('ja', 0.0):.4f}",
+                guard_text,
                 win_badge,
             )
         console.print(cmp_table)
@@ -543,9 +571,96 @@ def merge(
             console.print(f"[cyan]Saved comparison report:[/cyan] {effective_report}")
 
     console.print(
-        f"[bold green]Merged {len(report.accepted)} adapter(s) via '{report.method}'[/bold green] "
-        f"(total_samples={report.total_samples}) -> {output_dir}"
+        f"[bold green]Merged {len(report.accepted)} adapter(s) via '{report.method}' "
+        f"(origin={report.merge_origin}, total_samples={report.total_samples})[/bold green] -> {output_dir}"
     )
+
+
+@app.command(name="fetch-submissions")
+def fetch_submissions_cmd(
+    output_dir: Annotated[
+        Path,
+        typer.Option("--output", "-o", help="Local working directory to download open PR pointer manifests"),
+    ] = Path("work/pr_submissions"),
+    category: Annotated[
+        str,
+        typer.Option("--category", help="Submission category to fetch ('adapters' or 'datasets')"),
+    ] = "adapters",
+    config_path: Annotated[
+        Path,
+        typer.Option("--config", "-c", help="Path to config.yaml"),
+    ] = DEFAULT_CONFIG_PATH,
+) -> None:
+    """メンテナ専用: Open PR から軽量ポインタのみを一括取得する（mainを肥大化させない運用）。"""
+    if category not in ("adapters", "datasets"):
+        console.print("[bold red]--category は 'adapters' または 'datasets' を指定してください。[/bold red]")
+        raise typer.Exit(code=1)
+
+    cfg = load_config(config_path)
+    token = resolve_github_token(interactive_login=False, console=console)
+    items = fetch_open_submission_prs(
+        config=cfg,
+        output_dir=output_dir,
+        category=category,  # type: ignore[arg-type]
+        token=token,
+    )
+    table = Table(title=f"Fetched {len(items)} open PR submission(s) -> {output_dir}")
+    table.add_column("PR #", justify="right", style="cyan")
+    table.add_column("Author")
+    table.add_column("Submission ID", style="green")
+    table.add_column("Local Path")
+    for it in items:
+        table.add_row(f"#{it.pr_number}", it.pr_author, it.submission_id, str(it.local_dir))
+    console.print(table)
+
+
+@app.command()
+def release(
+    adapter_dir: Annotated[
+        Path,
+        typer.Option("--adapter", "-a", help="Merged adapter directory to publish"),
+    ] = Path("work/merged_adapter"),
+    config_path: Annotated[
+        Path,
+        typer.Option("--config", "-c", help="Path to config.yaml"),
+    ] = DEFAULT_CONFIG_PATH,
+    rounds_dir: Annotated[
+        Path,
+        typer.Option("--rounds-dir", help="Directory to store lightweight round manifest JSON"),
+    ] = Path("rounds"),
+    bundle_dir: Annotated[
+        Path,
+        typer.Option("--bundle-dir", help="Local directory for release zip artifact"),
+    ] = Path("work/releases"),
+    publish: Annotated[
+        bool,
+        typer.Option("--publish/--dry-run", help="Upload ZIP asset to GitHub Releases or run locally only"),
+    ] = True,
+    bump_config: Annotated[
+        bool,
+        typer.Option("--bump-config", help="Automatically update config.yaml for next round (parent_delta)"),
+    ] = False,
+) -> None:
+    """メンテナ専用: マージ済みアダプターを GitHub Releases へ公開し、次ラウンド用に config.yaml を更新する。"""
+    cfg = load_config(config_path)
+    token = resolve_github_token(interactive_login=publish, console=console) if publish else None
+    res = publish_round_release(
+        config=cfg,
+        merged_adapter_dir=adapter_dir,
+        config_path=config_path,
+        rounds_dir=rounds_dir,
+        bundle_dir=bundle_dir,
+        publish=publish,
+        bump_config=bump_config,
+        token=token,
+    )
+    console.print(f"[bold green]Round {res.round_id} Release Ready ({res.release_tag})[/bold green]")
+    console.print(f"  ZIP     : {res.bundle_zip}")
+    console.print(f"  SHA-256 : {res.bundle_sha256}")
+    console.print(f"  URL     : {res.asset_url or 'N/A'}")
+    console.print(f"  Manifest: {res.round_manifest_path}")
+    for note in res.notes:
+        console.print(f"  [cyan]*[/cyan] {note}")
 
 
 if __name__ == "__main__":

@@ -220,6 +220,7 @@ def test_submit_creates_github_pr_via_rest_api_and_never_leaks_token(tmp_path: P
 
     calls: list[tuple[str, str]] = []
     uploaded_paths: list[str] = []
+    uploaded_release_assets: list[tuple[str, int]] = []
 
     def _mock_github(request: httpx.Request) -> httpx.Response:
         path = request.url.path
@@ -237,6 +238,28 @@ def test_submit_creates_github_pr_via_rest_api_and_never_leaks_token(tmp_path: P
             )
         if request.method == "POST" and path.endswith("/merge-upstream"):
             return httpx.Response(200, json={"message": "ok"})
+        if request.method == "POST" and path == "/repos/contributor-alice/crowdlora/releases":
+            body = json.loads(request.content.decode("utf-8"))
+            tag = body["tag_name"]
+            return httpx.Response(
+                201,
+                json={
+                    "id": 777,
+                    "tag_name": tag,
+                    "upload_url": "https://uploads.github.com/repos/contributor-alice/crowdlora/releases/777/assets{?name,label}",
+                },
+            )
+        if request.method == "POST" and path == "/repos/contributor-alice/crowdlora/releases/777/assets":
+            asset_name = request.url.params.get("name", "")
+            uploaded_release_assets.append((asset_name, len(request.content)))
+            return httpx.Response(
+                201,
+                json={
+                    "browser_download_url": (
+                        f"https://github.com/contributor-alice/crowdlora/releases/download/sub-test/{asset_name}"
+                    )
+                },
+            )
         if request.method == "GET" and path == "/repos/contributor-alice/crowdlora/git/ref/heads/main":
             return httpx.Response(200, json={"object": {"sha": "base_commit_sha_111"}})
         if request.method == "GET" and path == "/repos/contributor-alice/crowdlora/git/commits/base_commit_sha_111":
@@ -255,6 +278,7 @@ def test_submit_creates_github_pr_via_rest_api_and_never_leaks_token(tmp_path: P
             body = json.loads(request.content.decode("utf-8"))
             assert secret_token not in body["body"]
             assert cfg.compute_hash() in body["body"]
+            assert "releases/download" in body["body"]
             return httpx.Response(
                 201,
                 json={"html_url": "https://github.com/stu2230085-maker/crowdlora/pull/42"},
@@ -273,6 +297,10 @@ def test_submit_creates_github_pr_via_rest_api_and_never_leaks_token(tmp_path: P
 
     assert result.kind == "adapter"
     assert result.pr_url == "https://github.com/stu2230085-maker/crowdlora/pull/42"
+    assert result.asset_url == (
+        "https://github.com/contributor-alice/crowdlora/releases/download/sub-test/adapter_model.safetensors"
+    )
+    assert result.asset_sha256 is not None and result.asset_sha256.startswith("sha256:")
     assert result.bundle_zip.is_file()
     with zipfile.ZipFile(result.bundle_zip) as zf:
         assert set(zf.namelist()) == {
@@ -280,13 +308,15 @@ def test_submit_creates_github_pr_via_rest_api_and_never_leaks_token(tmp_path: P
             "adapter_config.json",
             "metadata.json",
         }
+    # Binary safetensors MUST go to GitHub Release asset, NEVER to Git tree blobs!
+    assert len(uploaded_release_assets) == 1
+    assert uploaded_release_assets[0][0] == "adapter_model.safetensors"
     assert sorted(Path(p).name for p in uploaded_paths) == [
         "adapter_config.json",
-        "adapter_model.safetensors",
+        "manifest.json",
         "metadata.json",
     ]
     assert all(p.startswith("submissions/adapters/") for p in uploaded_paths)
-    # Token must NEVER appear in consent file or bundle metadata
     assert secret_token not in consent_file.read_text(encoding="utf-8")
 
 

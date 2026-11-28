@@ -32,26 +32,44 @@ jobs:
       - name: Run full test suite (pytest)
         run: uv run pytest -v
 
-      - name: Reject forbidden pickle/binary files anywhere in submissions/
+      - name: Enforce zero-bloat Git policy (block binaries, pickles, and >512KB files in submissions/)
         run: |
           if [ -d submissions ]; then
-            BAD=$(find submissions -type f \( -iname '*.bin' -o -iname '*.pt' -o -iname '*.pth' -o -iname '*.pkl' -o -iname '*.pickle' -o -iname '*.ckpt' -o -iname '*.py' -o -iname '*.sh' -o -iname '*.exe' \))
+            BAD=$(find submissions -type f \( \
+              -iname '*.bin' -o -iname '*.pt' -o -iname '*.pth' \
+              -o -iname '*.pkl' -o -iname '*.pickle' -o -iname '*.ckpt' \
+              -o -iname '*.safetensors' -o -iname '*.jsonl' \
+              -o -iname '*.py' -o -iname '*.sh' -o -iname '*.exe' \
+            \))
             if [ -n "$BAD" ]; then
-              echo "Forbidden files detected in submissions/:"
+              echo "Forbidden binary/large payload committed directly to Git under submissions/:"
               echo "$BAD"
+              echo "Please submit via `crowdlora submit` (GitHub Release pointer manifest.json only)."
+              exit 1
+            fi
+            HUGE=$(find submissions -type f -size +512k)
+            if [ -n "$HUGE" ]; then
+              echo "Files >512KB cannot be committed directly under submissions/:"
+              echo "$HUGE"
               exit 1
             fi
           fi
 
-      - name: Verify every submission directory under submissions/
+      - name: Verify every submission directory under submissions/ (including Release pointer download & SHA-256)
+        env:
+          PR_AUTHOR: ${{ github.event.pull_request.user.login }}
         run: |
           set -e
+          OWNER_FLAG=""
+          if [ -n "$PR_AUTHOR" ]; then
+            OWNER_FLAG="--expected-owner $PR_AUTHOR"
+          fi
           for category in adapters datasets; do
             if [ -d "submissions/$category" ]; then
               for d in submissions/$category/*; do
                 if [ -d "$d" ]; then
                   echo "Verifying $d ..."
-                  uv run crowdlora verify "$d"
+                  uv run crowdlora verify "$d" $OWNER_FLAG
                 fi
               done
             fi
@@ -60,7 +78,7 @@ jobs:
             for d in submissions/*; do
               if [ -d "$d" ] && [ "$(basename "$d")" != "adapters" ] && [ "$(basename "$d")" != "datasets" ]; then
                 echo "Verifying $d ..."
-                uv run crowdlora verify "$d"
+                uv run crowdlora verify "$d" $OWNER_FLAG
               fi
             done
           fi

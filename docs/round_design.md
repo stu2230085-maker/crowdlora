@@ -114,11 +114,12 @@ round:
 
 ---
 
-## 6. 次期実装ステップ（Phase 4 以降の実装タスク一覧）
+## 6. 実装状況（全機能実装済み）
 
-ラウンド制を実コードへ組み込む際は、以下の4点だけを追加すれば既存パイプラインへそのまま接続できます：
+以下の機能はすべて本リポジトリに実装・テスト済みです：
 
-1. `src/crowdlora/config.py`: オプションの `RoundSettings`（`id`, `parent_adapter_url`, `parent_adapter_sha256`, `parent_eval_score`, `merge_origin`）を追加。
-2. `src/crowdlora/train.py`: `config.round` が指定されている場合、親アダプターをキャッシュ取得＋SHA-256＆`verify_submission_dir` 検証し、スケーリング整合を取った上で `PeftModel.from_pretrained(..., is_trainable=True)` で学習開始。
-3. `src/crowdlora/merge.py`: `merge_origin == "parent_delta"` 時に親テンソル減算 → `add_weighted_adapter` → 親テンソル加算を行う差分マージ経路と、ドメイン別劣化ガードを追加。
-4. `crowdlora round-release`（メンテナ補助コマンド）: `rounds/round_NNN/manifest.json` の生成と、`gh release create` 用のリリース手順サマリー出力。
+1. `src/crowdlora/config.py`: `RoundSettings`（`id`, `parent_adapter_url`, `parent_adapter_sha256`, `parent_eval_score`, `merge_origin`, `max_domain_regression_pct`）
+2. `src/crowdlora/submit.py` & `src/crowdlora/remote.py`: 参加者フォーク GitHub Release へのバイナリアセットアップロード ＋ 軽量ポインタ PR（`manifest.json`、Git バイナリ肥大化 0 バイト）および SSRF / SHA-256 検証付きダウンローダ
+3. `src/crowdlora/train.py` & `src/crowdlora/rounds.py`: 親アダプターの SHA-256 検証・`lora_alpha` スケーリング整合・Warm-Start 引き継ぎ学習
+4. `src/crowdlora/merge.py` & `src/crowdlora/rounds.py`: 親アダプターからの積空間差分マージ（`parent_delta` + PEFT `merge_utils` + SVD 再圧縮）およびドメイン別劣化ガード
+5. `crowdlora fetch-submissions` & `crowdlora release --bump-config`: Open PR ポインタ回収、`main` 肥大化ゼロの GitHub Releases 公開、`rounds/round_NNN/manifest.json` 出力、`config.yaml` 自動更新

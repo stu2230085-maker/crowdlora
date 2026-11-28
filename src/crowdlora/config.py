@@ -98,6 +98,34 @@ class EvaluationSettings(BaseModel):
     eval_after_train: bool = True
 
 
+class RoundSettings(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    id: int = Field(default=1, ge=1)
+    parent_adapter_url: str | None = None
+    parent_adapter_sha256: str | None = None
+    parent_eval_score: float | None = None
+    merge_origin: Literal["zero", "parent_delta"] = "zero"
+    max_domain_regression_pct: float = Field(default=1.0, ge=0.0, le=100.0)
+
+    @model_validator(mode="after")
+    def _validate_parent_fields(self) -> RoundSettings:
+        if (
+            self.parent_adapter_url
+            and not self.parent_adapter_sha256
+            and (
+                self.parent_adapter_url.startswith(("http://", "https://"))
+                or self.parent_adapter_url.endswith(".zip")
+            )
+        ):
+            raise ValueError(
+                "round.parent_adapter_sha256 is required whenever round.parent_adapter_url is a URL or .zip"
+            )
+        if self.merge_origin == "parent_delta" and not self.parent_adapter_url:
+            raise ValueError("round.merge_origin='parent_delta' requires round.parent_adapter_url")
+        return self
+
+
 class RepositorySettings(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -116,6 +144,7 @@ class AppConfig(BaseModel):
     cleaning: CleaningSettings
     sources: list[SourceEntry] = Field(min_length=1)
     evaluation: EvaluationSettings = Field(default_factory=EvaluationSettings)
+    round: RoundSettings = Field(default_factory=RoundSettings)
     repository: RepositorySettings
 
     @property

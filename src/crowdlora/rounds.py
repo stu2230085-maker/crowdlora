@@ -1,0 +1,577 @@
+"""Round-based iterative training, parent-delta SVD merging, PR fetching, and GitHub Releases publishing."""
+
+from __future__ import annotations
+
+import json
+import re
+import shutil
+import tempfile
+import zipfile
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Literal
+
+import httpx
+import yaml
+
+from crowdlora.config import AppConfig
+from crowdlora.remote import (
+    compute_file_sha256,
+    download_verified_release_asset,
+    safe_extract_zip,
+)
+from crowdlora.schema import SubmissionMetadata, utc_now_iso
+from crowdlora.verify import (
+    MAX_ADAPTER_BYTES,
+    SubmissionVerificationError,
+    verify_submission_dir,
+)
+
+GITHUB_API_BASE = "https://api.github.com"
+DeltaMergeMethod = Literal["linear", "ties", "dare_ties", "dare_linear", "svd"]
+
+_ROUND_LR_SCHEDULE: dict[int, float] = {
+    1: 2.0e-4,
+    2: 1.5e-4,
+    3: 1.0e-4,
+}
+
+
+@dataclass
+class FetchedPRSubmission:
+    pr_number: int
+    pr_author: str
+    submission_id: str
+    category: Literal["adapters", "datasets"]
+    local_dir: Path
+
+
+@dataclass
+class RoundReleaseResult:
+    round_id: int
+    release_tag: str
+    bundle_zip: Path
+    bundle_sha256: str
+    asset_url: str | None
+    round_manifest_path: Path
+    config_bumped: bool = False
+    next_round_id: int | None = None
+    eval_score: float | None = None
+    notes: list[str] = field(default_factory=list)
+
+
+def _scrub_token(text: str, token: str | None) -> str:
+    if not token:
+        return text
+    return text.replace(token, "[REDACTED_TOKEN]")
+
+
+def resolve_parent_adapter(
+    config: AppConfig,
+    cache_dir: Path | None = None,
+    http_transport: httpx.BaseTransport | None = None,
+) -> Path | None:
+    """Download/extract (if needed) and strictly verify the parent round adapter."""
+    parent_ref = config.round.parent_adapter_url
+    if not parent_ref:
+        return None
+
+    cache_root = cache_dir or (Path("work") / "cache" / "parents")
+    cache_root.mkdir(parents=True, exist_ok=True)
+    expected_sha = config.round.parent_adapter_sha256
+
+    local_candidate = Path(parent_ref)
+    if local_candidate.is_dir():
+        verify_submission_dir(
+            local_candidate,
+            config=config,
+            allow_merged_alpha=True,
+            check_config_hash=False,
+        )
+        return local_candidate
+
+    # Either a local .zip archive or a remote GitHub Release .zip URL
+    if local_candidate.is_file():
+        zip_path = local_candidate
+        if expected_sha:
+            actual_sha = compute_file_sha256(zip_path)
+            if actual_sha != expected_sha:
+                raise SubmissionVerificationError(
+                    f"Parent adapter zip SHA-256 mismatch: expected {expected_sha}, got {actual_sha}"
+                )
+    elif parent_ref.startswith("https://"):
+        if not expected_sha:
+            raise SubmissionVerificationError(
+                "round.parent_adapter_sha256 is required for remote parent_adapter_url"
+            )
+        digest_tag = expected_sha.split(":", 1)[-1][:16]
+        zip_path = cache_root / f"parent_r{config.round.id}_{digest_tag}.zip"
+        download_verified_release_asset(
+            url=parent_ref,
+            expected_sha256=expected_sha,
+            dest_path=zip_path,
+            max_bytes=MAX_ADAPTER_BYTES + 2 * 1024 * 1024,
+            transport=http_transport,
+        )
+    else:
+        raise FileNotFoundError(f"Parent adapter not found: {parent_ref}")
+
+    extract_dir = cache_root / f"parent_r{config.round.id}_{zip_path.stem}_dir"
+    if not (extract_dir / "adapter_model.safetensors").is_file():
+        if extract_dir.exists():
+            shutil.rmtree(extract_dir)
+        safe_extract_zip(zip_path, extract_dir, max_total_bytes=MAX_ADAPTER_BYTES + 2 * 1024 * 1024)
+
+    verify_submission_dir(
+        extract_dir,
+        config=config,
+        allow_merged_alpha=True,
+        check_config_hash=False,
+    )
+    return extract_dir
+
+
+def prepare_warm_start_adapter(
+    parent_dir: Path,
+    config: AppConfig,
+    dest_dir: Path,
+) -> Path:
+    """Align parent adapter's lora_alpha to config.lora.lora_alpha with mathematically identical W = s*B@A."""
+    from safetensors.torch import load_file, save_file
+
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    parent_cfg = json.loads((parent_dir / "adapter_config.json").read_text(encoding="utf-8"))
+    parent_alpha = float(parent_cfg.get("lora_alpha", config.lora.lora_alpha))
+    target_alpha = float(config.lora.lora_alpha)
+
+    tensors = load_file(str(parent_dir / "adapter_model.safetensors"))
+    if abs(parent_alpha - target_alpha) > 1e-8:
+        ratio = parent_alpha / target_alpha
+        scaled_tensors = {}
+        for k, v in tensors.items():
+            if "lora_B" in k:
+                scaled_tensors[k] = (v.float() * ratio).to(v.dtype)
+            else:
+                scaled_tensors[k] = v
+    else:
+        scaled_tensors = tensors
+
+    save_file(scaled_tensors, str(dest_dir / "adapter_model.safetensors"))
+    aligned_cfg = dict(parent_cfg)
+    aligned_cfg["lora_alpha"] = config.lora.lora_alpha
+    aligned_cfg["lora_dropout"] = config.lora.lora_dropout
+    aligned_cfg["base_model_name_or_path"] = config.base_model
+    (dest_dir / "adapter_config.json").write_text(
+        json.dumps(aligned_cfg, indent=2, ensure_ascii=False),
+        encoding="utf-8",
+    )
+    return dest_dir
+
+
+def _extract_lora_pairs(
+    adapter_dir: Path,
+) -> tuple[dict[str, tuple[object, object]], float, dict]:
+    """Load safetensors as {module_prefix: (lora_A, lora_B)} plus scaling factor alpha/r."""
+    from safetensors.torch import load_file
+
+    cfg = json.loads((adapter_dir / "adapter_config.json").read_text(encoding="utf-8"))
+    scaling = float(cfg["lora_alpha"]) / float(cfg["r"])
+    raw = load_file(str(adapter_dir / "adapter_model.safetensors"))
+
+    a_map: dict[str, object] = {}
+    b_map: dict[str, object] = {}
+    for k, tensor in raw.items():
+        if ".lora_A." in k:
+            prefix = k.split(".lora_A.", 1)[0]
+            a_map[prefix] = tensor
+        elif ".lora_B." in k:
+            prefix = k.split(".lora_B.", 1)[0]
+            b_map[prefix] = tensor
+
+    pairs: dict[str, tuple[object, object]] = {}
+    for prefix, a_t in a_map.items():
+        if prefix in b_map:
+            pairs[prefix] = (a_t, b_map[prefix])
+    return pairs, scaling, cfg
+
+
+def merge_adapters_with_parent_delta(
+    parent_dir: Path,
+    candidate_dirs: list[Path],
+    weights: list[float],
+    output_dir: Path,
+    config: AppConfig,
+    method: DeltaMergeMethod = "ties",
+    density: float = 0.5,
+) -> Path:
+    """Merge Round t>=2 adapters in exact delta product space: W_new = W_parent + Merge({W_i - W_parent}).
+
+    Uses PEFT's official `merge_utils` (`ties`, `dare_ties`, `dare_linear`, `task_arithmetic`)
+    and compresses back to rank `config.lora.r` via truncated SVD, avoiding both A/B naive averaging
+    and accidental pruning of previously learned parent knowledge.
+    """
+    import torch
+    from peft.utils import merge_utils
+    from safetensors.torch import save_file
+
+    parent_pairs, parent_scaling, parent_cfg = _extract_lora_pairs(parent_dir)
+    cand_loaded = [_extract_lora_pairs(cdir) for cdir in candidate_dirs]
+    target_rank = config.lora.r
+
+    # Match calibrated scaling for PEFT's disjoint_merge vs additive merge
+    cal_weights = (
+        [w * float(len(weights)) for w in weights]
+        if method in ("ties", "dare_ties")
+        else list(weights)
+    )
+    weight_tensor = torch.tensor(cal_weights, dtype=torch.float32)
+
+    torch.manual_seed(config.training.seed)
+    out_tensors: dict[str, torch.Tensor] = {}
+
+    for prefix, (p_a_obj, p_b_obj) in parent_pairs.items():
+        p_a: torch.Tensor = p_a_obj.float()  # type: ignore[union-attr]
+        p_b: torch.Tensor = p_b_obj.float()  # type: ignore[union-attr]
+        w_parent = parent_scaling * (p_b @ p_a)
+
+        deltas: list[torch.Tensor] = []
+        for c_pairs, c_scaling, _ in cand_loaded:
+            c_a_obj, c_b_obj = c_pairs[prefix]
+            w_cand = c_scaling * (c_b_obj.float() @ c_a_obj.float())  # type: ignore[union-attr]
+            deltas.append(w_cand - w_parent)
+
+        if method in ("linear", "svd"):
+            merged_delta = merge_utils.task_arithmetic(deltas, weight_tensor)
+        elif method == "ties":
+            merged_delta = merge_utils.ties(deltas, weight_tensor, density=density)
+        elif method == "dare_ties":
+            merged_delta = merge_utils.dare_ties(deltas, weight_tensor, density=density)
+        elif method == "dare_linear":
+            merged_delta = merge_utils.dare_linear(deltas, weight_tensor, density=density)
+        else:
+            raise ValueError(f"Unsupported parent-delta merge method: {method}")
+
+        w_new = w_parent + merged_delta
+
+        # Optimal rank-r factorization via SVD: W_new ~= (U_r * sqrt(S_r)) @ (sqrt(S_r) * Vh_r)
+        u, s, vh = torch.linalg.svd(w_new, full_matrices=False)
+        r_eff = min(target_rank, s.shape[0])
+        sqrt_s = torch.sqrt(torch.clamp(s[:r_eff], min=0.0))
+        b_new = u[:, :r_eff] * sqrt_s.unsqueeze(0)
+        a_new = sqrt_s.unsqueeze(1) * vh[:r_eff, :]
+
+        if r_eff < target_rank:
+            b_pad = torch.zeros((w_new.shape[0], target_rank), dtype=torch.float32)
+            a_pad = torch.zeros((target_rank, w_new.shape[1]), dtype=torch.float32)
+            b_pad[:, :r_eff] = b_new
+            a_pad[:r_eff, :] = a_new
+            b_new, a_new = b_pad, a_pad
+
+        out_tensors[f"{prefix}.lora_A.weight"] = a_new.contiguous()
+        out_tensors[f"{prefix}.lora_B.weight"] = b_new.contiguous()
+
+    output_dir.mkdir(parents=True, exist_ok=True)
+    st_path = output_dir / "adapter_model.safetensors"
+    save_file(out_tensors, str(st_path))
+
+    # Downcast to bfloat16 if >45MB so GitHub Release assets stay compact
+    if st_path.stat().st_size > 45 * 1024 * 1024:
+        compact = {k: v.to(torch.bfloat16) for k, v in out_tensors.items()}
+        save_file(compact, str(st_path))
+
+    out_cfg = dict(parent_cfg)
+    out_cfg["r"] = target_rank
+    out_cfg["lora_alpha"] = target_rank  # scaling = 1.0 matches W_new = B_new @ A_new
+    out_cfg["base_model_name_or_path"] = config.base_model
+    (output_dir / "adapter_config.json").write_text(
+        json.dumps(out_cfg, indent=2, ensure_ascii=False),
+        encoding="utf-8",
+    )
+    return output_dir
+
+
+def fetch_open_submission_prs(
+    config: AppConfig,
+    output_dir: Path,
+    category: Literal["adapters", "datasets"] = "adapters",
+    token: str | None = None,
+    api_base: str = GITHUB_API_BASE,
+    http_transport: httpx.BaseTransport | None = None,
+) -> list[FetchedPRSubmission]:
+    """Fetch lightweight submission pointer/metadata files from open GitHub PRs without merging into main."""
+    github_repo = config.repository.github_repo
+    sub_prefix = f"{config.repository.submissions_dir.strip('/')}/{category}/"
+
+    headers = {
+        "Accept": "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28",
+        "User-Agent": "CrowdLoRA/0.1",
+    }
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+
+    fetched: list[FetchedPRSubmission] = []
+    allowed_names = (
+        {"manifest.json", "adapter_config.json", "metadata.json"}
+        if category == "adapters"
+        else {"manifest.json", "data_metadata.json"}
+    )
+
+    try:
+        with httpx.Client(
+            base_url=api_base,
+            headers=headers,
+            timeout=60.0,
+            transport=http_transport,
+        ) as client:
+            prs_resp = client.get(
+                f"/repos/{github_repo}/pulls",
+                params={"state": "open", "per_page": 100},
+            )
+            prs_resp.raise_for_status()
+            prs = prs_resp.json()
+
+            for pr in prs:
+                pr_number = int(pr["number"])
+                pr_author = str(pr.get("user", {}).get("login") or "")
+                files_resp = client.get(
+                    f"/repos/{github_repo}/pulls/{pr_number}/files",
+                    params={"per_page": 100},
+                )
+                files_resp.raise_for_status()
+                pr_files = files_resp.json()
+
+                grouped: dict[str, list[dict]] = {}
+                for fobj in pr_files:
+                    fname = str(fobj.get("filename") or "")
+                    if not fname.startswith(sub_prefix):
+                        continue
+                    rest = fname[len(sub_prefix) :]
+                    parts = rest.split("/")
+                    if len(parts) != 2:
+                        continue
+                    sub_id, leaf = parts
+                    if leaf not in allowed_names:
+                        continue
+                    grouped.setdefault(sub_id, []).append(fobj)
+
+                for sub_id, fobjs in grouped.items():
+                    dest = output_dir / category / sub_id
+                    dest.mkdir(parents=True, exist_ok=True)
+                    for fobj in fobjs:
+                        leaf = str(fobj["filename"]).rsplit("/", 1)[-1]
+                        raw_url = str(fobj.get("raw_url") or "")
+                        if not raw_url.startswith("https://"):
+                            continue
+                        content_resp = client.get(raw_url, follow_redirects=True)
+                        content_resp.raise_for_status()
+                        (dest / leaf).write_bytes(content_resp.content)
+
+                    fetched.append(
+                        FetchedPRSubmission(
+                            pr_number=pr_number,
+                            pr_author=pr_author,
+                            submission_id=sub_id,
+                            category=category,
+                            local_dir=dest,
+                        )
+                    )
+    except (httpx.HTTPError, KeyError, ValueError, OSError) as exc:
+        raise RuntimeError(f"Failed fetching open PR submissions: {_scrub_token(str(exc), token)}") from None
+
+    return fetched
+
+
+def _upload_github_release_asset(
+    github_repo: str,
+    tag_name: str,
+    release_name: str,
+    release_body: str,
+    asset_path: Path,
+    token: str,
+    prerelease: bool = False,
+    api_base: str = GITHUB_API_BASE,
+    http_transport: httpx.BaseTransport | None = None,
+) -> str:
+    """Create (or reuse) a GitHub Release and upload a binary asset via streaming binary POST."""
+    headers = {
+        "Authorization": f"Bearer {token}",
+        "Accept": "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28",
+        "User-Agent": "CrowdLoRA/0.1",
+    }
+
+    try:
+        with httpx.Client(
+            base_url=api_base,
+            headers=headers,
+            timeout=180.0,
+            transport=http_transport,
+        ) as client:
+            rel_resp = client.post(
+                f"/repos/{github_repo}/releases",
+                json={
+                    "tag_name": tag_name,
+                    "name": release_name,
+                    "body": release_body,
+                    "draft": False,
+                    "prerelease": prerelease,
+                },
+            )
+            if rel_resp.status_code == 422:
+                # Reuse existing release tag if re-running
+                rel_resp = client.get(f"/repos/{github_repo}/releases/tags/{tag_name}")
+            rel_resp.raise_for_status()
+            rel_data = rel_resp.json()
+
+            upload_tpl = str(rel_data["upload_url"])
+            upload_base = re.sub(r"\{.*\}$", "", upload_tpl)
+            upload_url = f"{upload_base}?name={asset_path.name}"
+
+            asset_headers = {
+                "Authorization": f"Bearer {token}",
+                "Accept": "application/vnd.github+json",
+                "Content-Type": "application/octet-stream",
+                "User-Agent": "CrowdLoRA/0.1",
+            }
+            up_resp = client.post(
+                upload_url,
+                headers=asset_headers,
+                content=asset_path.read_bytes(),
+            )
+            up_resp.raise_for_status()
+            return str(up_resp.json()["browser_download_url"])
+    except (httpx.HTTPError, KeyError, ValueError, OSError) as exc:
+        raise RuntimeError(f"GitHub Release upload failed: {_scrub_token(str(exc), token)}") from None
+
+
+def publish_round_release(
+    config: AppConfig,
+    merged_adapter_dir: Path,
+    config_path: Path = Path("config.yaml"),
+    rounds_dir: Path = Path("rounds"),
+    bundle_dir: Path = Path("work/releases"),
+    publish: bool = True,
+    bump_config: bool = False,
+    token: str | None = None,
+    http_transport: httpx.BaseTransport | None = None,
+) -> RoundReleaseResult:
+    """Package verified merged adapter into GitHub Release (never Git main) and optionally bump config.yaml."""
+    verified = verify_submission_dir(
+        merged_adapter_dir,
+        config=config,
+        allow_merged_alpha=True,
+    )
+    meta: SubmissionMetadata = verified.metadata
+    round_id = config.round.id
+    tag = f"round-{round_id:03d}"
+    zip_name = f"adapter_round_{round_id:03d}.zip"
+
+    bundle_dir.mkdir(parents=True, exist_ok=True)
+    bundle_zip = bundle_dir / zip_name
+
+    with tempfile.TemporaryDirectory() as tmp_str:
+        stage = Path(tmp_str)
+        for fname in ("adapter_model.safetensors", "adapter_config.json", "metadata.json"):
+            shutil.copy2(verified.adapter_dir / fname, stage / fname)
+        with zipfile.ZipFile(bundle_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            for fname in ("adapter_model.safetensors", "adapter_config.json", "metadata.json"):
+                zf.write(stage / fname, arcname=fname)
+
+    bundle_sha = compute_file_sha256(bundle_zip)
+    asset_url: str | None = None
+    notes: list[str] = []
+
+    if publish and token:
+        release_body = (
+            f"## CrowdLoRA Merged Adapter — {tag}\n\n"
+            f"- **Base Model**: `{config.base_model}`\n"
+            f"- **Config Hash**: `{meta.config_hash}`\n"
+            f"- **Total Samples**: {meta.sample_count}\n"
+            f"- **Eval Score**: {meta.eval_score if meta.eval_score is not None else 'N/A'}\n"
+            f"- **SHA-256**: `{bundle_sha}`\n"
+            f"- **Licenses**: {', '.join(meta.licenses)}\n"
+        )
+        asset_url = _upload_github_release_asset(
+            github_repo=config.repository.github_repo,
+            tag_name=tag,
+            release_name=f"CrowdLoRA {tag} Merged Adapter",
+            release_body=release_body,
+            asset_path=bundle_zip,
+            token=token,
+            prerelease=False,
+            http_transport=http_transport,
+        )
+        notes.append(f"GitHub Release へ公開しました: {asset_url}")
+    else:
+        asset_url = (
+            f"https://github.com/{config.repository.github_repo}/releases/download/{tag}/{zip_name}"
+            if not publish
+            else None
+        )
+        notes.append(
+            "ドライランまたはトークン未指定のため GitHub Release へのアップロードをスキップしました。"
+        )
+
+    round_dir = rounds_dir / f"round_{round_id:03d}"
+    round_dir.mkdir(parents=True, exist_ok=True)
+    manifest_path = round_dir / "manifest.json"
+    manifest_payload = {
+        "round_id": round_id,
+        "release_tag": tag,
+        "base_model": config.base_model,
+        "config_hash": meta.config_hash,
+        "sample_count": meta.sample_count,
+        "eval_score": meta.eval_score,
+        "eval_details": meta.eval_details,
+        "licenses": meta.licenses,
+        "sources": [s.model_dump(mode="json") for s in meta.sources],
+        "asset_filename": zip_name,
+        "asset_url": asset_url,
+        "asset_sha256": bundle_sha,
+        "asset_size_bytes": bundle_zip.stat().st_size,
+        "created_at": utc_now_iso(),
+    }
+    manifest_path.write_text(
+        json.dumps(manifest_payload, indent=2, ensure_ascii=False),
+        encoding="utf-8",
+    )
+
+    config_bumped = False
+    next_round_id: int | None = None
+    if bump_config:
+        if not asset_url:
+            raise RuntimeError("Cannot --bump-config without a resolved Release asset URL")
+        next_round_id = round_id + 1
+        raw_cfg = yaml.safe_load(config_path.read_text(encoding="utf-8"))
+        raw_cfg["round"] = {
+            "id": next_round_id,
+            "parent_adapter_url": asset_url,
+            "parent_adapter_sha256": bundle_sha,
+            "parent_eval_score": meta.eval_score,
+            "merge_origin": "parent_delta",
+            "max_domain_regression_pct": config.round.max_domain_regression_pct,
+        }
+        next_lr = _ROUND_LR_SCHEDULE.get(next_round_id, 7.0e-5)
+        raw_cfg["training"]["learning_rate"] = next_lr
+        config_path.write_text(
+            yaml.safe_dump(raw_cfg, sort_keys=False, allow_unicode=True),
+            encoding="utf-8",
+        )
+        config_bumped = True
+        notes.append(
+            f"{config_path} を Round {next_round_id} 用に自動更新しました (lr={next_lr}, merge_origin=parent_delta)。"
+        )
+
+    return RoundReleaseResult(
+        round_id=round_id,
+        release_tag=tag,
+        bundle_zip=bundle_zip,
+        bundle_sha256=bundle_sha,
+        asset_url=asset_url,
+        round_manifest_path=manifest_path,
+        config_bumped=config_bumped,
+        next_round_id=next_round_id,
+        eval_score=meta.eval_score,
+        notes=notes,
+    )

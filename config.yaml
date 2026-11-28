@@ -114,7 +114,16 @@ evaluation:
   max_seq_length: 1024
   eval_after_train: true
 
-# 共有リポジトリ設定（HFアカウント不要のため公開GitHubリポジトリに一本化）
+# ラウンド制設定（Round 2 以降は前ラウンドの GitHub Release アダプターを引き継ぎます）
+round:
+  id: 1
+  parent_adapter_url: null
+  parent_adapter_sha256: null
+  parent_eval_score: null
+  merge_origin: "zero"
+  max_domain_regression_pct: 1.0
+
+# 共有リポジトリ設定（HFアカウント不要・バイナリは GitHub Releases へ逃がし Git 履歴は軽量維持）
 repository:
   github_repo: "stu2230085-maker/crowdlora"
   submissions_dir: "submissions"
