@@ -54,17 +54,21 @@ flowchart TD
 
 ### 解決策：親アダプターからの差分（Delta）に対してマージを行う
 
-各参加者 $i$ の有効な更新量（LoRA テンソル空間における差分）を
+LoRA の `A` / `B` テンソルを直接引き算したり平均したりしても、意味のある差分にはなりません。同じ重み更新 $\Delta W$ を表す $(A, B)$ の組は無数にあり、`A` と `B` を別々に平均するのと同じ落とし穴にはまるためです。そこで本実装では、各アダプターを**積空間（実効的な重み更新 $\Delta W$）**に展開してから差分を取ります。
 
-$$\Delta_i = \theta_i - M_{t-1}$$
+アダプター $i$ の実効的な重み更新を $W_i = s_i \, B_i A_i$（$s_i = \alpha_i / r_i$）、親アダプターのそれを $W_{t-1} = s_p \, B_p A_p$ として、各参加者 $i$ の有効な更新量を
 
-として抽出し、差分群 $\{\Delta_i\}$ と重み $\{w_i\}$（サンプル数と評価改善幅から算出）に対して `linear` / `ties` / `dare_ties` を適用した上で、親アダプターに加算します：
+$$\Delta_i = W_i - W_{t-1}$$
 
-$$M_t = M_{t-1} + \operatorname{Merge}\bigl(\{\Delta_i\},\, \{w_i\}\bigr)$$
+として抽出します。差分群 $\{\Delta_i\}$ と重み $\{w_i\}$（サンプル数と評価改善幅から算出）に対して `linear`（task arithmetic）/ `ties` / `dare_ties` / `dare_linear` を適用した上で、親に加算します：
+
+$$W_t = W_{t-1} + \operatorname{Merge}\bigl(\{\Delta_i\},\, \{w_i\}\bigr)$$
+
+最後に、$W_t$ を切り詰め SVD でランク $r$ の $(A, B)$ に再圧縮し（$B_t = U_r \sqrt{S_r}$, $A_t = \sqrt{S_r}\, V_r^{\top}$）、出力アダプター $M_t$ とします。これは低ランク近似のため、マージ結果の実効ランクが $r$ を超える場合は情報の一部が失われます。実装は `src/crowdlora/rounds.py` の `merge_adapters_with_parent_delta` を参照してください。
 
 ### LoRA スケーリング（`lora_alpha`）の整合
 
-PEFT の `add_weighted_adapter` は出力アダプターの `lora_alpha` を `r`（スケーリング係数 $1.0$）に正規化します。Round $t+1$ で `config.yaml` の `lora_alpha`（例: `32`, スケーリング係数 $\alpha / r = 2.0$）と一貫性を保つため、親アダプターの `lora_B` をロード時に比率 $(r / \alpha)$ でスケーリング変換してから継続学習に入ることで、学習初期の出力分布を $M_{t-1}$ と数学的に完全一致させた状態でスタートできます。
+PEFT の `add_weighted_adapter` は出力アダプターの `lora_alpha` を `r`（スケーリング係数 $1.0$）に正規化します。Round 2 以降の SVD 再圧縮でも、出力アダプターの `lora_alpha` を `r`（スケーリング係数 $1.0$）に揃えて書き出します。Round $t+1$ で `config.yaml` の `lora_alpha`（例: `32`, スケーリング係数 $\alpha / r = 2.0$）と一貫性を保つため、親アダプターの `lora_B` をロード時に比率 $(r / \alpha)$ でスケーリング変換してから継続学習に入ることで、学習初期の出力分布を $M_{t-1}$ と数学的に完全一致させた状態でスタートできます。
 
 ---
 
