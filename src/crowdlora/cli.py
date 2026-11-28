@@ -37,7 +37,12 @@ from crowdlora.rounds import (
 )
 from crowdlora.runner import run_participant_pipeline
 from crowdlora.schema import SubmissionMetadata
-from crowdlora.submit import SubmissionTransport, resolve_github_token, submit_artifact
+from crowdlora.submit import (
+    SubmissionTransport,
+    SubmissionUploadError,
+    resolve_github_token,
+    submit_artifact,
+)
 from crowdlora.train import run_training
 from crowdlora.verify import (
     SubmissionVerificationError,
@@ -118,6 +123,11 @@ def run(
     except ConsentDeclinedError as exc:
         console.print(f"[bold yellow]{exc}[/bold yellow]")
         raise typer.Exit(code=2) from None
+    except SubmissionUploadError as exc:
+        console.print(f"[bold red]送信エラー:[/bold red] {exc}")
+        if exc.bundle_zip is not None:
+            console.print(f"[cyan]検証済みローカルバックアップZIP:[/cyan] {exc.bundle_zip}")
+        raise typer.Exit(code=1) from None
 
 
 @app.command()
@@ -296,6 +306,11 @@ def submit(
         raise typer.Exit(code=2) from None
     except SubmissionVerificationError as exc:
         console.print(f"[bold red]提出前検証エラー (REJECTED):[/bold red] {exc}")
+        raise typer.Exit(code=1) from None
+    except SubmissionUploadError as exc:
+        console.print(f"[bold red]送信エラー:[/bold red] {exc}")
+        if exc.bundle_zip is not None:
+            console.print(f"[cyan]検証済みローカルバックアップZIP:[/cyan] {exc.bundle_zip}")
         raise typer.Exit(code=1) from None
 
     if result.pr_url:

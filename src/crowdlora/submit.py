@@ -46,6 +46,14 @@ _ALLOWED_GAS_REDIRECT_HOSTS = (
 _RESUMABLE_CHUNK_BYTES = 8 * 1024 * 1024  # 8 MiB (strict multiple of Google Drive's 256 KiB chunk requirement)
 
 
+class SubmissionUploadError(RuntimeError):
+    """Raised when remote upload fails after staging and verifying a local submission ZIP."""
+
+    def __init__(self, message: str, bundle_zip: Path | None = None) -> None:
+        super().__init__(message)
+        self.bundle_zip = bundle_zip
+
+
 @dataclass
 class SubmissionResult:
     kind: Literal["adapter", "dataset"]
@@ -548,10 +556,14 @@ def upload_bundle_anonymously(
                 if not loc:
                     raise ValueError("Empty redirect Location from GAS receiver")
                 loc_parsed = urlparse(loc)
-                if (
-                    loc_parsed.scheme != "https"
-                    or loc_parsed.netloc.lower() not in _ALLOWED_GAS_REDIRECT_HOSTS
-                ):
+                target_host = loc_parsed.netloc.lower()
+                if loc_parsed.scheme != "https" or target_host not in _ALLOWED_GAS_REDIRECT_HOSTS:
+                    if target_host == "accounts.google.com":
+                        raise ValueError(
+                            "Disallowed GAS redirect target (https://accounts.google.com — Google Sign-In required): "
+                            "Ensure GAS Web App access is set to 'Anyone' ('全員', NOT 'Anyone with a Google Account'), "
+                            "or deploy via a personal @gmail.com account if Google Workspace blocks anonymous access."
+                        )
                     raise ValueError(
                         f"Disallowed GAS redirect target: {loc_parsed.scheme}://{loc_parsed.netloc}"
                     )
@@ -562,8 +574,15 @@ def upload_bundle_anonymously(
             else:
                 raise ValueError("Too many redirects from GAS anonymous receiver")
 
+            try:
+                data = resp.json()
+            except ValueError as exc:
+                raise ValueError(
+                    f"GAS receiver returned HTTP {resp.status_code} non-JSON response (HTML/Drive error). "
+                    "Ensure the deployed GAS Web App grants anonymous access to 'Anyone' ('全員') and its /exec URL is active."
+                ) from exc
+
             resp.raise_for_status()
-            data = resp.json()
             if not isinstance(data, dict) or not data.get("ok"):
                 err_detail = data.get("error") if isinstance(data, dict) else str(data)
                 raise ValueError(f"GAS receiver rejected submission: {err_detail}")
@@ -673,18 +692,22 @@ def submit_artifact(
         # Explicit anonymous mode: zero GitHub authentication required
         if via == "anonymous":
             if not anon_url:
-                raise ValueError(
+                raise SubmissionUploadError(
                     "匿名提出先 URL が未設定です。config.yaml の repository.anonymous_submit_url "
-                    "または環境変数 CROWDLORA_SUBMIT_URL を設定してください。"
+                    "または環境変数 CROWDLORA_SUBMIT_URL を設定してください。",
+                    bundle_zip=bundle_zip,
                 )
-            receipt_id, bundle_sha = upload_bundle_anonymously(
-                endpoint_url=anon_url,
-                bundle_zip=bundle_zip,
-                submission_id=submission_id,
-                kind=kind,
-                metadata=metadata,
-                transport=http_transport,
-            )
+            try:
+                receipt_id, bundle_sha = upload_bundle_anonymously(
+                    endpoint_url=anon_url,
+                    bundle_zip=bundle_zip,
+                    submission_id=submission_id,
+                    kind=kind,
+                    metadata=metadata,
+                    transport=http_transport,
+                )
+            except RuntimeError as exc:
+                raise SubmissionUploadError(str(exc), bundle_zip=bundle_zip) from exc
             return SubmissionResult(
                 kind=kind,
                 submission_id=submission_id,
@@ -703,14 +726,17 @@ def submit_artifact(
             console=console,
         )
         if via == "auto" and not existing_token and anon_url:
-            receipt_id, bundle_sha = upload_bundle_anonymously(
-                endpoint_url=anon_url,
-                bundle_zip=bundle_zip,
-                submission_id=submission_id,
-                kind=kind,
-                metadata=metadata,
-                transport=http_transport,
-            )
+            try:
+                receipt_id, bundle_sha = upload_bundle_anonymously(
+                    endpoint_url=anon_url,
+                    bundle_zip=bundle_zip,
+                    submission_id=submission_id,
+                    kind=kind,
+                    metadata=metadata,
+                    transport=http_transport,
+                )
+            except RuntimeError as exc:
+                raise SubmissionUploadError(str(exc), bundle_zip=bundle_zip) from exc
             return SubmissionResult(
                 kind=kind,
                 submission_id=submission_id,
@@ -742,16 +768,19 @@ def submit_artifact(
                 ),
             )
 
-        pr_url, branch_name, asset_url, uploaded_sha = create_github_pr_via_api(
-            github_repo=config.repository.github_repo,
-            repo_subpath=repo_subpath,
-            stage_dir=stage_dir,
-            submission_id=submission_id,
-            kind=kind,
-            metadata=metadata,
-            token=token,
-            transport=http_transport,
-        )
+        try:
+            pr_url, branch_name, asset_url, uploaded_sha = create_github_pr_via_api(
+                github_repo=config.repository.github_repo,
+                repo_subpath=repo_subpath,
+                stage_dir=stage_dir,
+                submission_id=submission_id,
+                kind=kind,
+                metadata=metadata,
+                token=token,
+                transport=http_transport,
+            )
+        except RuntimeError as exc:
+            raise SubmissionUploadError(str(exc), bundle_zip=bundle_zip) from exc
         return SubmissionResult(
             kind=kind,
             submission_id=submission_id,
