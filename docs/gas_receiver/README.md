@@ -48,13 +48,13 @@ repository:
 ## 疎通確認・メンテナ回収コマンド
 
 ### 0. 匿名公開疎通チェック（`curl`）
-Google ログインなしで JSON 応答が返るか先に確認します（`HTTP/2 200` かつ `{"ok":true,...}` が返れば正常です）。
+Google ログインなしで JSON 応答が返るか先に確認します（GAS は正常時でも `script.googleusercontent.com/macros/echo?...` へ一度 `302` リダイレクトするため `-L` 付きで確認すると `HTTP/2 200` と `{"ok":true,...}` が返ります）。
 
 ```bash
-curl -i -sS "<WEB_APP_URL>"
+curl -i -sSL "<WEB_APP_URL>"
 ```
 
-- `Location: https://accounts.google.com/...` への `302` リダイレクトや `Page Not Found` などの HTML が返る場合は、「アクセスできるユーザー」が `全員` になっていないか、組織アカウントの制限により匿名公開がブロックされています。
+- `Location: https://accounts.google.com/...` への `302` リダイレクトや `Page Not Found` などの HTML が返る場合は、「アクセスできるユーザー」が `全員` になっていないか、組織アカウントの制限により匿名公開がブロックされています（※ `curl -X POST -L` はリダイレクト先でも `POST` を維持してしまいエラーになるため、送信試験は下の `crowdlora submit` を使ってください）。
 
 ### 1. 動作確認（`config.yaml` を書き換える前に環境変数でテスト）
 ```bash
