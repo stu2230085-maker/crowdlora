@@ -159,3 +159,29 @@ def test_config_hash_is_identical_across_windows_crlf_and_linux_lf(tmp_path: Pat
     crlf_file.write_bytes((raw_text.replace("\r\n", "\n").replace("\n", "\r\n") + "\r\n# extra comment\r\n").encode("utf-8"))
 
     assert load_config(lf_file).compute_hash() == load_config(crlf_file).compute_hash()
+
+
+@pytest.mark.parametrize(
+    ("bad_field", "bad_value", "match_msg"),
+    [
+        ("base_model_name_or_path", "evil/backdoored-model", "base_model_name_or_path mismatch"),
+        ("auto_mapping", {"AutoModelForCausalLM": "evil.CustomModel"}, "Forbidden auto_mapping"),
+        ("modules_to_save", ["lm_head"], "modules_to_save is not permitted"),
+        ("fan_in_fan_out", True, "fan_in_fan_out=True is not permitted"),
+    ],
+)
+def test_rejects_poisoned_adapter_config_fields(
+    tmp_path: Path,
+    bad_field: str,
+    bad_value: object,
+    match_msg: str,
+) -> None:
+    cfg = _load_default_cfg()
+    sub_dir = _make_valid_submission(tmp_path / f"bad_{bad_field}", cfg)
+
+    adapter_cfg = json.loads((sub_dir / "adapter_config.json").read_text(encoding="utf-8"))
+    adapter_cfg[bad_field] = bad_value
+    (sub_dir / "adapter_config.json").write_text(json.dumps(adapter_cfg), encoding="utf-8")
+
+    with pytest.raises(SubmissionVerificationError, match=match_msg):
+        verify_submission_dir(sub_dir, cfg)

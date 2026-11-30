@@ -519,3 +519,54 @@ def test_cli_submit_prints_backup_zip_on_upload_error(tmp_path: Path, monkeypatc
     assert result.exit_code == 1
     assert "検証済みローカルバックアップZIP:" in normalized
     assert str(backup_zip) in normalized
+
+
+def test_safe_extract_zip_blocks_symlinks_and_header_spoofed_zip_bombs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from crowdlora.remote import _ZIP_MAX_ENTRIES, safe_extract_zip
+
+    # 1. Symlink entry in ZIP archive must be rejected
+    sym_zip = tmp_path / "symlink.zip"
+    with zipfile.ZipFile(sym_zip, "w") as zf:
+        zinfo = zipfile.ZipInfo("link_to_etc")
+        zinfo.create_system = 3
+        zinfo.external_attr = 0o120777 << 16
+        zf.writestr(zinfo, "/etc/passwd")
+
+    with pytest.raises(ValueError, match="Symlink entries are forbidden"):
+        safe_extract_zip(sym_zip, tmp_path / "out_sym", max_total_bytes=1024 * 1024)
+
+    # 2. Entry-count flood must be rejected
+    flood_zip = tmp_path / "flood.zip"
+    with zipfile.ZipFile(flood_zip, "w") as zf:
+        for i in range(_ZIP_MAX_ENTRIES + 1):
+            zf.writestr(f"f_{i}.txt", b"x")
+
+    with pytest.raises(ValueError, match="too many entries"):
+        safe_extract_zip(flood_zip, tmp_path / "out_flood", max_total_bytes=1024 * 1024)
+
+    # 3. Normal compressed ZIP exceeding max_total_bytes must be rejected cleanly
+    big_zip = tmp_path / "big.zip"
+    with zipfile.ZipFile(big_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("payload.bin", b"A" * 4096)
+
+    out_big = tmp_path / "out_big"
+    with pytest.raises(ValueError, match="exceeds limit"):
+        safe_extract_zip(big_zip, out_big, max_total_bytes=1024)
+    assert not (out_big / "payload.bin").exists()
+
+    # 4. Header-spoofed ZIP (claimed file_size=10 vs real 4096 payload) raises BadZipFile and leaves no partial file
+    orig_infolist = zipfile.ZipFile.infolist
+
+    def _spoofed_infolist(self: zipfile.ZipFile) -> list[zipfile.ZipInfo]:
+        infos = orig_infolist(self)
+        for info in infos:
+            info.file_size = 10
+        return infos
+
+    monkeypatch.setattr(zipfile.ZipFile, "infolist", _spoofed_infolist)
+    out_spoof = tmp_path / "out_spoof"
+    with pytest.raises(zipfile.BadZipFile):
+        safe_extract_zip(big_zip, out_spoof, max_total_bytes=1024)
+    assert not (out_spoof / "payload.bin").exists()

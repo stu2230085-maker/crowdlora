@@ -10,6 +10,7 @@ import zipfile
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal
+from urllib.parse import urlparse
 
 import httpx
 import yaml
@@ -17,6 +18,7 @@ import yaml
 from crowdlora.clean import _fingerprint
 from crowdlora.config import AppConfig
 from crowdlora.remote import (
+    _is_allowed_redirect_host,
     compute_file_sha256,
     download_verified_release_asset,
     safe_extract_zip,
@@ -314,6 +316,40 @@ def merge_adapters_with_parent_delta(
     return output_dir
 
 
+_SAFE_SUB_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
+_MAX_PR_META_BYTES = 1024 * 1024  # 1 MiB limit for lightweight PR pointer/metadata JSONs
+
+
+def _download_raw_pr_bytes(
+    client: httpx.Client,
+    raw_url: str,
+    max_bytes: int = _MAX_PR_META_BYTES,
+) -> bytes:
+    current_url = raw_url.strip()
+    for _ in range(5):
+        parsed = urlparse(current_url)
+        if parsed.scheme != "https" or not _is_allowed_redirect_host(parsed.netloc):
+            raise ValueError(f"Disallowed PR raw_url host: {parsed.scheme}://{parsed.netloc}")
+        with client.stream("GET", current_url) as resp:
+            if resp.status_code in (301, 302, 303, 307, 308):
+                loc = resp.headers.get("Location", "").strip()
+                if not loc:
+                    raise ValueError("Empty redirect Location fetching PR submission file")
+                current_url = loc
+                continue
+            resp.raise_for_status()
+            content_len = resp.headers.get("Content-Length")
+            if content_len and content_len.isdigit() and int(content_len) > max_bytes:
+                raise ValueError(f"PR metadata file exceeds size limit ({max_bytes} bytes)")
+            buf = bytearray()
+            for chunk in resp.iter_bytes(chunk_size=65536):
+                buf.extend(chunk)
+                if len(buf) > max_bytes:
+                    raise ValueError(f"PR metadata stream exceeded limit ({max_bytes} bytes)")
+            return bytes(buf)
+    raise ValueError(f"Too many redirects fetching PR submission file: {raw_url}")
+
+
 def fetch_open_submission_prs(
     config: AppConfig,
     output_dir: Path,
@@ -325,6 +361,7 @@ def fetch_open_submission_prs(
     """Fetch lightweight submission pointer/metadata files from open GitHub PRs without merging into main."""
     github_repo = config.repository.github_repo
     sub_prefix = f"{config.repository.submissions_dir.strip('/')}/{category}/"
+    category_root = (output_dir / category).resolve()
 
     headers = {
         "Accept": "application/vnd.github+json",
@@ -342,12 +379,21 @@ def fetch_open_submission_prs(
     )
 
     try:
-        with httpx.Client(
-            base_url=api_base,
-            headers=headers,
-            timeout=60.0,
-            transport=http_transport,
-        ) as client:
+        with (
+            httpx.Client(
+                base_url=api_base,
+                headers=headers,
+                timeout=60.0,
+                follow_redirects=False,
+                transport=http_transport,
+            ) as client,
+            httpx.Client(
+                headers={"User-Agent": "CrowdLoRA/0.1"},
+                timeout=60.0,
+                follow_redirects=False,
+                transport=http_transport,
+            ) as raw_client,
+        ):
             prs_resp = client.get(
                 f"/repos/{github_repo}/pulls",
                 params={"state": "open", "per_page": 100},
@@ -375,21 +421,24 @@ def fetch_open_submission_prs(
                     if len(parts) != 2:
                         continue
                     sub_id, leaf = parts
+                    if sub_id in (".", "..") or not _SAFE_SUB_ID_RE.match(sub_id):
+                        raise ValueError(f"Invalid submission_id path segment in PR #{pr_number}: {sub_id!r}")
                     if leaf not in allowed_names:
                         continue
                     grouped.setdefault(sub_id, []).append(fobj)
 
                 for sub_id, fobjs in grouped.items():
-                    dest = output_dir / category / sub_id
+                    dest = (category_root / sub_id).resolve()
+                    if not dest.is_relative_to(category_root):
+                        raise ValueError(f"Path traversal blocked for submission_id {sub_id!r}")
                     dest.mkdir(parents=True, exist_ok=True)
                     for fobj in fobjs:
                         leaf = str(fobj["filename"]).rsplit("/", 1)[-1]
                         raw_url = str(fobj.get("raw_url") or "")
-                        if not raw_url.startswith("https://"):
+                        if not raw_url:
                             continue
-                        content_resp = client.get(raw_url, follow_redirects=True)
-                        content_resp.raise_for_status()
-                        (dest / leaf).write_bytes(content_resp.content)
+                        payload_bytes = _download_raw_pr_bytes(raw_client, raw_url)
+                        (dest / leaf).write_bytes(payload_bytes)
 
                     fetched.append(
                         FetchedPRSubmission(

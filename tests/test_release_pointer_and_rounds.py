@@ -444,3 +444,88 @@ def test_full_round_1_to_round_2_release_warm_start_and_parent_delta_merge(tmp_p
     # Round 2 merged adapter must strictly improve over Round 1 parent!
     assert r2_report.merged_eval_score > r2_report.parent_eval_score
     verify_submission_dir(r2_merged, cfg_r2, allow_merged_alpha=True)
+
+
+def test_fetch_open_submission_prs_blocks_traversal_token_leak_and_ssrf(tmp_path: Path) -> None:
+    cfg = _default_cfg()
+    seen_raw_auth: list[str | None] = []
+    secret_token = "ghp_super_secret_pr_fetcher_token_123456789"
+
+    # 1. Verify Authorization token is NEVER forwarded to raw.githubusercontent.com
+    def _mock_token_isolation(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/repos/stu2230085-maker/crowdlora/pulls":
+            assert request.headers.get("Authorization") == f"Bearer {secret_token}"
+            return httpx.Response(200, json=[{"number": 21, "user": {"login": "alice"}}])
+        if request.url.path == "/repos/stu2230085-maker/crowdlora/pulls/21/files":
+            return httpx.Response(
+                200,
+                json=[
+                    {
+                        "filename": "submissions/adapters/adp_02/manifest.json",
+                        "raw_url": "https://raw.githubusercontent.com/alice/crowdlora/br/manifest.json",
+                    }
+                ],
+            )
+        if request.url.host == "raw.githubusercontent.com":
+            seen_raw_auth.append(request.headers.get("Authorization"))
+            return httpx.Response(200, content=b'{"ok": true}')
+        return httpx.Response(404)
+
+    items = fetch_open_submission_prs(
+        config=cfg,
+        output_dir=tmp_path / "pr_isolated",
+        category="adapters",
+        token=secret_token,
+        http_transport=httpx.MockTransport(_mock_token_isolation),
+    )
+    assert len(items) == 1
+    assert seen_raw_auth == [None]
+
+    # 2. Block '..' path traversal in submission_id
+    def _mock_traversal(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/pulls"):
+            return httpx.Response(200, json=[{"number": 22, "user": {"login": "mallory"}}])
+        return httpx.Response(
+            200,
+            json=[
+                {
+                    "filename": "submissions/adapters/../metadata.json",
+                    "raw_url": "https://raw.githubusercontent.com/mallory/crowdlora/br/metadata.json",
+                }
+            ],
+        )
+
+    with pytest.raises(RuntimeError, match="Invalid submission_id"):
+        fetch_open_submission_prs(
+            config=cfg,
+            output_dir=tmp_path / "pr_traversal",
+            category="adapters",
+            http_transport=httpx.MockTransport(_mock_traversal),
+        )
+
+    # 3. Block disallowed external raw_url & SSRF redirect
+    def _mock_ssrf_redirect(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/pulls"):
+            return httpx.Response(200, json=[{"number": 23, "user": {"login": "mallory"}}])
+        if request.url.path.endswith("/files"):
+            return httpx.Response(
+                200,
+                json=[
+                    {
+                        "filename": "submissions/adapters/adp_03/manifest.json",
+                        "raw_url": "https://github.com/mallory/crowdlora/raw/br/manifest.json",
+                    }
+                ],
+            )
+        return httpx.Response(
+            302,
+            headers={"Location": "https://169.254.169.254/latest/meta-data/"},
+        )
+
+    with pytest.raises(RuntimeError, match="Disallowed PR raw_url host"):
+        fetch_open_submission_prs(
+            config=cfg,
+            output_dir=tmp_path / "pr_ssrf",
+            category="adapters",
+            http_transport=httpx.MockTransport(_mock_ssrf_redirect),
+        )
