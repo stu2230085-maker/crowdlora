@@ -390,10 +390,23 @@ def verify_submission_dir(
     except json.JSONDecodeError as exc:
         raise SubmissionVerificationError(f"Invalid adapter_config.json: {exc}") from exc
 
+    if not isinstance(adapter_cfg, dict):
+        raise SubmissionVerificationError("Invalid adapter_config.json: expected JSON object")
     if adapter_cfg.get("peft_type") != "LORA":
         raise SubmissionVerificationError(
             f"Unsupported peft_type '{adapter_cfg.get('peft_type')}'; expected 'LORA'"
         )
+    base_model_in_cfg = adapter_cfg.get("base_model_name_or_path")
+    if base_model_in_cfg is not None and str(base_model_in_cfg) != config.base_model:
+        raise SubmissionVerificationError(
+            f"base_model_name_or_path mismatch in adapter_config.json: '{base_model_in_cfg}' != '{config.base_model}'"
+        )
+    if adapter_cfg.get("auto_mapping"):
+        raise SubmissionVerificationError("Forbidden auto_mapping field in adapter_config.json")
+    if adapter_cfg.get("modules_to_save"):
+        raise SubmissionVerificationError("modules_to_save is not permitted in LoRA adapter submissions")
+    if adapter_cfg.get("fan_in_fan_out"):
+        raise SubmissionVerificationError("fan_in_fan_out=True is not permitted in adapter_config.json")
     if adapter_cfg.get("r") != config.lora.r:
         raise SubmissionVerificationError(
             f"LoRA rank mismatch: adapter has r={adapter_cfg.get('r')}, expected r={config.lora.r}"
