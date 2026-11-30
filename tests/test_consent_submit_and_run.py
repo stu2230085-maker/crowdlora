@@ -379,5 +379,6 @@ def test_colab_notebook_has_single_code_cell_and_valid_json() -> None:
     ast.parse(src)
     assert "crowdlora" in src
     assert '"uv", "sync", "--frozen"' in src
+    assert 'USE_GOOGLE_DRIVE = False' in src
     assert "input(" in src
     assert "ghp_" not in src and "hf_" not in src
