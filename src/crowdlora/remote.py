@@ -215,8 +215,12 @@ def materialize_pointer_submission(
     return mat_dir, manifest
 
 
+_ZIP_MAX_ENTRIES = 64
+
+
 def safe_extract_zip(zip_path: Path, dest_dir: Path, max_total_bytes: int) -> Path:
-    """Safely extract a zip file preventing Zip Slip path traversal and zip bombs."""
+    """Safely extract a zip file preventing Zip Slip traversal, symlinks, and header-spoofed zip bombs."""
+    import stat
     import zipfile
 
     dest_dir.mkdir(parents=True, exist_ok=True)
@@ -224,18 +228,33 @@ def safe_extract_zip(zip_path: Path, dest_dir: Path, max_total_bytes: int) -> Pa
     total_extracted = 0
 
     with zipfile.ZipFile(zip_path, "r") as zf:
-        for info in zf.infolist():
+        infos = zf.infolist()
+        if len(infos) > _ZIP_MAX_ENTRIES:
+            raise ValueError(f"Archive contains too many entries ({len(infos)} > {_ZIP_MAX_ENTRIES})")
+        for info in infos:
+            mode = info.external_attr >> 16
+            if stat.S_ISLNK(mode):
+                raise ValueError(f"Symlink entries are forbidden in archives: {info.filename!r}")
             if info.is_dir():
                 continue
             member_path = (resolved_dest / info.filename).resolve()
             if not member_path.is_relative_to(resolved_dest):
                 raise ValueError(f"Zip Slip traversal blocked for archive entry: {info.filename!r}")
-            total_extracted += info.file_size
-            if total_extracted > max_total_bytes:
+            if info.file_size > max_total_bytes or total_extracted + info.file_size > max_total_bytes:
                 raise ValueError(f"Archive uncompressed size exceeds limit ({max_total_bytes} bytes)")
             member_path.parent.mkdir(parents=True, exist_ok=True)
-            with zf.open(info, "r") as src, member_path.open("wb") as dst:
-                shutil.copyfileobj(src, dst)
+            try:
+                with zf.open(info, "r") as src, member_path.open("wb") as dst:
+                    while chunk := src.read(65536):
+                        total_extracted += len(chunk)
+                        if total_extracted > max_total_bytes:
+                            raise ValueError(
+                                f"Archive decompressed stream exceeded limit ({max_total_bytes} bytes)"
+                            )
+                        dst.write(chunk)
+            except Exception:
+                member_path.unlink(missing_ok=True)
+                raise
 
     return dest_dir
 
