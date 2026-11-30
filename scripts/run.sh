@@ -1,12 +1,12 @@
 #!/usr/bin/env sh
 # CrowdLoRA 1-command launcher for Linux / WSL / macOS
 # Usage (pinned release tag recommended):
-#   curl -LsSf https://raw.githubusercontent.com/stu2230085-maker/crowdlora/v0.1.1/scripts/run.sh | sh
+#   curl -LsSf https://raw.githubusercontent.com/stu2230085-maker/crowdlora/v0.1.2/scripts/run.sh | sh
 
 set -eu
 
 REPO_SLUG="${CROWDLORA_REPO:-stu2230085-maker/crowdlora}"
-REF="${CROWDLORA_REF:-${CROWDLORA_BRANCH:-v0.1.1}}"
+REF="${CROWDLORA_REF:-${CROWDLORA_BRANCH:-v0.1.2}}"
 BASE_DIR="${CROWDLORA_HOME:-$HOME/.crowdlora}"
 REPO_DIR="$BASE_DIR/repo"
 WORK_DIR="$BASE_DIR/work"
